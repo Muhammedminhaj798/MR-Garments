@@ -15,7 +15,7 @@ import {
   warehouseReceiptLines,
   warehouseReceipts,
 } from "../../db/schema";
-import { type Ledger, loadLedger, receivedOfLine } from "../ledger/ledger";
+import { inSequence, type Ledger, loadLedger, receivedOfLine } from "../ledger/ledger";
 import { round2 } from "../orders/money";
 
 // Landed cost per order (docs/wave3-contracts.md sections 6.1-6.2; goods per docs/unified-ledger.md). Coordinator-owned:
@@ -152,13 +152,6 @@ export function computeLandedCosts(facts: LandedCostFacts): Map<string, OrderLan
     });
   }
   return costs;
-}
-
-/** Promise.all, one at a time (a transaction's single connection). */
-async function inSequence<T extends readonly unknown[]>(list: T) {
-  const done: unknown[] = [];
-  for (const item of list) done.push(await item);
-  return done as { -readonly [K in keyof T]: Awaited<T[K]> };
 }
 
 /**

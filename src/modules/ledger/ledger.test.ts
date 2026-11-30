@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   items,
@@ -489,6 +490,30 @@ describe("the journal is append-only", () => {
     await ctx.db.delete(orders).where(eq(orders.id, seeded.other.id));
     const kept = await ctx.db.select().from(supplierLedgerEntries).where(eq(supplierLedgerEntries.poNumber, "H-1"));
     expect(kept).toMatchObject([{ orderId: null, amount: -3_000 }]);
+  });
+});
+
+describe("loadLedger reads", () => {
+  it("run one at a time inside a transaction (its one connection) and give the same ledger as on the pool", async () => {
+    await seedLegacy();
+    await backfill(true);
+    const onPool = await loadLedger(ctx.db);
+    const query = pg.Client.prototype.query as (...args: unknown[]) => Promise<unknown>;
+    let running = 0;
+    let most = 0;
+    const spy = vi.spyOn(pg.Client.prototype, "query").mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+      most = Math.max(most, ++running);
+      return query.apply(this, args).finally(() => (running -= 1));
+    } as never);
+    try {
+      const inTransaction = await ctx.db.transaction((tx) => loadLedger(tx));
+      expect(most).toBe(1);
+      expect([...inTransaction.accounts]).toEqual([...onPool.accounts]);
+      expect([...inTransaction.orders]).toEqual([...onPool.orders]);
+      expect(onPool.accounts.size).toBeGreaterThan(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

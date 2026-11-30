@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, like, type SQL, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, PgTransaction } from "drizzle-orm/pg-core";
 
 import { compareCurrencies } from "../../currencies";
 import type { Database } from "../../db/client";
@@ -685,6 +685,13 @@ const heldAccount = (supplierId: string, currency: string, entries: number): Led
   entries,
 });
 
+/** Promise.all, one at a time (a transaction's single connection). */
+export async function inSequence<T extends readonly unknown[]>(list: T) {
+  const done: unknown[] = [];
+  for (const item of list) done.push(await item);
+  return done as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 /**
  * Loads the journal and the live orders (of the suppliers given, or all) and projects every account. One query each for
  * entries, orders and holds. ponytail: in memory per supplier (a few hundred rows); a SQL window query when orders reach
@@ -694,9 +701,10 @@ export async function loadLedger(db: Reader, scope: { supplierIds?: string[] } =
   const ids = scope.supplierIds;
   if (ids && ids.length === 0) return emptyLedger();
   const ofSuppliers = (column: typeof e.supplierId | typeof orders.supplierId | typeof holds.supplierId): SQL | undefined => (ids ? inArray(column, ids) : undefined);
-  // One query after another, never Promise.all: LED-3 and PAY-2 call this inside their transaction, and a transaction is
-  // one connection (pg queues concurrent queries on it with a deprecation warning and pg@9 refuses them).
-  const entryRows = await db
+  // Drizzle's queries start when awaited. Inside a transaction (LED-3, PAY-2/4, the final landed-cost guard) they run one
+  // after another, in this order: a transaction is one connection (pg queues concurrent queries on it with a deprecation
+  // warning and pg@9 refuses them). On the pool they run together.
+  const entryQuery = db
     .select({
       id: e.id,
       supplierId: e.supplierId,
@@ -715,7 +723,7 @@ export async function loadLedger(db: Reader, scope: { supplierIds?: string[] } =
     .from(e)
     .where(ofSuppliers(e.supplierId))
     .orderBy(asc(e.entryDate), asc(e.createdAt), asc(e.id));
-  const orderSelect = await db
+  const orderQuery = db
     .select({
       id: orders.id,
       po: orders.poNumber,
@@ -727,16 +735,18 @@ export async function loadLedger(db: Reader, scope: { supplierIds?: string[] } =
     .from(orders)
     .where(ofSuppliers(orders.supplierId));
   // Each order's received quantity (0 = awaiting goods), from the same China receipts as its value.
-  const receivedRows = await db
+  const receivedQuery = db
     .select({ orderId: orderLines.orderId, received: sql<number>`coalesce(sum(${receiptLines.quantity}), 0)`.mapWith(Number) })
     .from(receiptLines)
     .innerJoin(orderLines, eq(orderLines.id, receiptLines.orderLineId))
     .innerJoin(orders, eq(orders.id, orderLines.orderId))
     .where(ofSuppliers(orders.supplierId))
     .groupBy(orderLines.orderId);
+  const holdQuery = db.select({ supplierId: holds.supplierId, currency: holds.currency }).from(holds).where(ofSuppliers(holds.supplierId));
+  const queries = [entryQuery, orderQuery, receivedQuery, holdQuery] as const;
+  const [entryRows, orderSelect, receivedRows, holdRows] = db instanceof PgTransaction ? await inSequence(queries) : await Promise.all(queries);
   const receivedOf = new Map(receivedRows.map((row) => [row.orderId, row.received]));
   const orderRowList = orderSelect.map((row) => ({ ...row, received: receivedOf.get(row.id) ?? 0 }));
-  const holdRows = await db.select({ supplierId: holds.supplierId, currency: holds.currency }).from(holds).where(ofSuppliers(holds.supplierId));
   const held = new Set(holdRows.map((row) => accountKey(row.supplierId, row.currency)));
   const keys = new Set([...entryRows.map((row) => accountKey(row.supplierId, row.currency)), ...held]);
   const accounts = new Map<string, LedgerAccount>();
