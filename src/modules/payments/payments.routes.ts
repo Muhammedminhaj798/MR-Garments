@@ -351,7 +351,9 @@ export function paymentsRoutes({ db }: RouteContext) {
     const body = (req.body ?? {}) as Record<string, unknown>;
     if (typeof body === "object" && "supplierId" in body) {
       const result = await recordSupplierPayment(parse(supplierPayment, body), req.user!.id, atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "Full"));
-      res.status(result.created ? 201 : 200).json({ payment: await view(result.id), ledger: await postedBalances(db, result.id) });
+      // After the commit: the row with its settlement and the posted balances, read together.
+      const [payment, ledger] = await Promise.all([view(result.id), postedBalances(db, result.id)]);
+      res.status(result.created ? 201 : 200).json({ payment, ledger });
       return;
     }
     if (body.payeeRole === "supplier") throw validationFailed({ payeeRole: M.supplierOnOrder });
