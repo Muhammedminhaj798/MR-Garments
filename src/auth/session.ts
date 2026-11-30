@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import connectPgSimple from "connect-pg-simple";
-import session from "express-session";
+import session, { type SessionData } from "express-session";
 import type pg from "pg";
 
 import type { Config } from "../config";
@@ -19,11 +19,27 @@ export const KEEP_SIGNED_IN_MS = 30 * 24 * 60 * 60 * 1000;
 
 const PgStore = connectPgSimple(session);
 
+/**
+ * The store's expiry update (rolling: true touches the session after every response) no longer holds the response:
+ * express-session waits for touch's callback before sending the last byte, so it is called at once and the UPDATE runs
+ * in the background, errors logged. The SQL is the store's own, `UPDATE ... WHERE sid = $2`: it never inserts, so a
+ * late touch cannot bring back a session that sign-out or a new session ID deleted, and a lost one only lets the
+ * session expire sooner. Reads, saves and deletes still wait as before.
+ */
+class BackgroundTouchStore extends PgStore {
+  override touch(sid: string, sess: SessionData, callback?: () => void) {
+    super.touch(sid, sess, ((error?: Error) => {
+      if (error) console.error(`Session expiry update failed: ${error.message}`);
+    }) as () => void);
+    callback?.();
+  }
+}
+
 export function sessionMiddleware(pool: pg.Pool, settings: Config) {
   return session({
     name: SESSION_COOKIE,
     secret: settings.SESSION_SECRET,
-    store: new PgStore({
+    store: new BackgroundTouchStore({
       pool,
       tableName: "session",
       createTableIfMissing: false,

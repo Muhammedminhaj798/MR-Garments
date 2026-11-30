@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { RequestHandler } from "express";
 
 import type { Database } from "../db/client";
@@ -32,6 +32,7 @@ declare module "express-serve-static-core" {
 }
 
 export async function findCurrentUser(db: Database, userId: string): Promise<CurrentUser | undefined> {
+  // One round trip: the stage grants come with the user (every request reads both).
   const rows = await db
     .select({
       id: users.id,
@@ -42,20 +43,20 @@ export async function findCurrentUser(db: Database, userId: string): Promise<Cur
       officeId: locations.id,
       officeName: locations.name,
       officeType: locations.type,
+      stages: sql<number[]>`array(select ${userStageGrants.stage} from ${userStageGrants} where ${userStageGrants.userId} = ${users.id})`,
     })
     .from(users)
     .leftJoin(locations, eq(users.locationId, locations.id))
     .where(eq(users.id, userId));
   const row = rows[0];
   if (!row || row.status !== "Active") return undefined;
-  const grants = await db.select({ stage: userStageGrants.stage }).from(userStageGrants).where(eq(userStageGrants.userId, userId));
   return {
     id: row.id,
     name: row.name,
     email: row.email,
     role: row.role as Role,
     office: row.officeId ? { id: row.officeId, name: row.officeName!, type: row.officeType as LocationType } : null,
-    stages: grants.map((grant) => grant.stage).sort((a, b) => a - b),
+    stages: row.stages.map(Number).sort((a, b) => a - b),
   };
 }
 
