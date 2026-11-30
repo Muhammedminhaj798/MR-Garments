@@ -425,12 +425,18 @@ export async function supplierHistoryReceipts(db: Database, supplierId: string, 
 // agent (sea-freight) payments apart from the supplier's, and the container-level clearing and transport records.
 
 export async function supplierHistoryLandedCost(db: Database, supplierId: string, q: z.infer<typeof landedCostQuery>) {
+  if (!z.uuid().safeParse(supplierId).success) throw notFound("Supplier");
+  // The reads start beside the supplier's 404 check, which still answers first (their error is ignored when it does).
+  const reading = Promise.resolve().then(() =>
+    Promise.all([
+      supplierOrders(db, orderReportsQuery.parse({ supplierId, po: q.q, from: q.from, to: q.to })),
+      db.select({ orderId: finalCostProtections.orderId, at: finalCostProtections.protectedAt }).from(finalCostProtections).where(eq(finalCostProtections.supplierId, supplierId)),
+      paymentQuery(db, and(eq(orders.supplierId, supplierId), eq(payments.payeeRole, "agent"))).orderBy(...newestPaymentsFirst),
+    ]),
+  );
+  reading.catch(() => undefined);
   const supplier = brief(await supplierOr404(db, supplierId));
-  const [result, protections, agentRows] = await Promise.all([
-    supplierOrders(db, orderReportsQuery.parse({ supplierId, po: q.q, from: q.from, to: q.to })),
-    db.select({ orderId: finalCostProtections.orderId, at: finalCostProtections.protectedAt }).from(finalCostProtections).where(eq(finalCostProtections.supplierId, supplierId)),
-    paymentQuery(db, and(eq(orders.supplierId, supplierId), eq(payments.payeeRole, "agent"))).orderBy(...newestPaymentsFirst),
-  ]);
+  const [result, protections, agentRows] = await reading;
   const protectedAt = new Map(protections.map((row) => [row.orderId, row.at.toISOString()]));
   const rows = (result.suppliers[0]?.rows ?? []).filter(
     (row) => !q.status || (q.status === "none" ? row.landedCost === null : row.landedCost !== null && row.landedCost.final === (q.status === "final")),

@@ -230,13 +230,17 @@ async function heldRecords(db: Pick<Database, "select">, supplierId: string, cur
 
 /**
  * LED-2's body (PAY-1 sends its accounts and totals too): every account of the ledger given with its supplier, by name
- * then currency, and per-currency totals that leave held accounts out.
+ * then currency, and per-currency totals that leave held accounts out. The suppliers load while the ledger (or its
+ * pending load) finishes, so pass a pool reader, never a transaction.
  */
-export async function ledgerOverview(db: Pick<Database, "select">, ledger: Ledger) {
-  const supplierRows = await db
-    .select({ id: suppliers.id, code: suppliers.code, name: suppliers.name, status: suppliers.status, currency: suppliers.currency })
-    .from(suppliers)
-    .orderBy(sql`lower(${suppliers.name})`);
+export async function ledgerOverview(db: Pick<Database, "select">, ledgerLoad: Ledger | Promise<Ledger>) {
+  const [supplierRows, ledger] = await Promise.all([
+    db
+      .select({ id: suppliers.id, code: suppliers.code, name: suppliers.name, status: suppliers.status, currency: suppliers.currency })
+      .from(suppliers)
+      .orderBy(sql`lower(${suppliers.name})`),
+    ledgerLoad,
+  ]);
   const byId = new Map(supplierRows.map((row) => [row.id, row]));
   const accounts = [...ledger.accounts.values()]
     .map((account) => {
@@ -321,7 +325,7 @@ export function ledgerRoutes({ db }: RouteContext) {
 
   // LED-2. Every supplier account (supplier name, then currency) and per-currency totals that leave held accounts out.
   router.get("/supplier-ledger", requirePermission("payments", "View"), async (_req, res) => {
-    res.json(await ledgerOverview(db, await loadLedger(db)));
+    res.json(await ledgerOverview(db, loadLedger(db)));
   });
 
   // LED-3. Management only (payments Full): a signed correction of one account, with a reason, in one transaction under

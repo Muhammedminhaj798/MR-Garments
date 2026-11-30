@@ -7,6 +7,7 @@ import { requirePermission } from "../../auth/current-user";
 import { orderedCurrencies } from "../../currencies";
 import type { Database } from "../../db/client";
 import {
+  containerLines,
   containers,
   items,
   locations,
@@ -286,8 +287,9 @@ export function warehouseRoutes({ db }: RouteContext) {
   router.get("/warehouse-receipts/:transportId", requirePermission("warehouse", "View"), async (req, res) => {
     const id = String(req.params.transportId);
     if (!isUuid(id)) throw notFound("Trip");
-    const found = (
-      await db
+    // The trip and its saved receipt (one per trip) together; then its lines, the goods and their suppliers together.
+    const [[found], [saved]] = await Promise.all([
+      db
         .select({
           id: transports.id,
           containerId: containers.id,
@@ -304,13 +306,8 @@ export function warehouseRoutes({ db }: RouteContext) {
         })
         .from(transports)
         .innerJoin(containers, eq(containers.id, transports.containerId))
-        .where(eq(transports.id, id))
-    )[0];
-    if (!found) throw notFound("Trip");
-    // The trip's date (loaded on the truck) is the cutoff of the previous outstanding; the response's trip leaves it out.
-    const { loadedOn: tripDate, ...trip } = found;
-    const saved = (
-      await db
+        .where(eq(transports.id, id)),
+      db
         .select({
           id: warehouseReceipts.id,
           locationId: warehouseReceipts.locationId,
@@ -320,20 +317,33 @@ export function warehouseRoutes({ db }: RouteContext) {
           status: warehouseReceipts.status,
         })
         .from(warehouseReceipts)
-        .where(eq(warehouseReceipts.transportId, id))
-    )[0];
-    const savedLines = saved
-      ? await db
-          .select({ orderLineId: warehouseReceiptLines.orderLineId, teamId: warehouseReceiptLines.teamId, quantity: warehouseReceiptLines.quantity })
-          .from(warehouseReceiptLines)
-          .where(eq(warehouseReceiptLines.receiptId, saved.id))
-      : [];
-    const goods = await goodsIn(db, trip.containerId);
+        .where(eq(warehouseReceipts.transportId, id)),
+    ]);
+    if (!found) throw notFound("Trip");
+    // The trip's date (loaded on the truck) is the cutoff of the previous outstanding; the response's trip leaves it out.
+    const { loadedOn: tripDate, ...trip } = found;
+    // The suppliers of the orders whose goods the container carries (the orders goodsIn lists), for the ledger below.
+    const [savedLines, goods, owners] = await Promise.all([
+      saved
+        ? db
+            .select({ orderLineId: warehouseReceiptLines.orderLineId, teamId: warehouseReceiptLines.teamId, quantity: warehouseReceiptLines.quantity })
+            .from(warehouseReceiptLines)
+            .where(eq(warehouseReceiptLines.receiptId, saved.id))
+        : [],
+      goodsIn(db, trip.containerId),
+      canSeeCost(req.user!)
+        ? db
+            .selectDistinct({ id: orders.supplierId })
+            .from(containerLines)
+            .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+            .innerJoin(orders, eq(orders.id, orderLines.orderId))
+            .where(eq(containerLines.containerId, trip.containerId))
+        : [],
+    ]);
     const orderIds = [...new Set(goods.map((line) => line.orderId))];
     // Supplier money: only for users who see the cost and payments (Management today).
     const seesOwed = canSeeCost(req.user!) && atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "View");
     // The ledger of the trip's suppliers, once: the goods cost and the previous outstanding both read it.
-    const owners = orderIds.length && canSeeCost(req.user!) ? await db.select({ id: orders.supplierId }).from(orders).where(inArray(orders.id, orderIds)) : [];
     const ledger = canSeeCost(req.user!) ? await loadLedger(db, { supplierIds: [...new Set(owners.map((row) => row.id))] }) : null;
     const [teamList, warehouses, costs, ordered, owed] = await Promise.all([
       teamOptions(db, [...new Set(savedLines.map((line) => line.teamId))]),

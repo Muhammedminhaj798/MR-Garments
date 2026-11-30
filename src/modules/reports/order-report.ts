@@ -109,10 +109,11 @@ export async function orderReport(db: Database, po: string, user: CurrentUser) {
     .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
     .where(eq(orderLines.orderId, orderId));
   const logistics = can("containers");
-  // The supplier's ledger: the payments section's figures and the landed cost's goods both read it.
-  const ledger = can("payments") || can("landedCost") ? await loadLedger(db, { supplierIds: [row.supplierId] }) : null;
+  // The supplier's ledger: the payments section's figures, the settling credits' details and the landed cost's goods all
+  // read it. It loads beside the sections below; each one that needs it waits for it.
+  const ledgerLoad = can("payments") || can("landedCost") ? loadLedger(db, { supplierIds: [row.supplierId] }) : null;
 
-  const [[header], lineRows, paymentList, receiptRows, containerList, containerLineRows, clearingRows, tripRows, receiptList, receiptLineRows, costs, account] =
+  const [[header], lineRows, paymentList, receiptRows, containerList, containerLineRows, clearingRows, tripRows, receiptList, receiptLineRows, costs, account, slices] =
     await Promise.all([
       db
         .select({
@@ -323,12 +324,12 @@ export async function orderReport(db: Database, po: string, user: CurrentUser) {
           .where(eq(orderLines.orderId, orderId))
           .orderBy(asc(orderLines.position), asc(teams.createdAt), asc(teams.name)),
       ),
-      section("landedCost", () => loadLandedCosts(db, [orderId], ledger!)),
+      section("landedCost", () => ledgerLoad!.then((ledger) => loadLandedCosts(db, [orderId], ledger))),
       // The supplier's account beside this order (payments View, as the money is): every order's value, settled and
       // outstanding per currency (held accounts left out), its ledger accounts and statement, and the supplier deposits
       // archive with its transactions.
       section("payments", async () => {
-        const [perOrder, deposits, entries] = await Promise.all([
+        const [perOrder, deposits, entries, ledger] = await Promise.all([
           db
             .select({ id: orders.id, currency: orders.currency, closed: orderClosed, orderValueCny: orderMoney.orderValueCny })
             .from(orders)
@@ -336,6 +337,7 @@ export async function orderReport(db: Database, po: string, user: CurrentUser) {
             .where(eq(orders.supplierId, row.supplierId)),
           depositRows(db, eq(supplierDeposits.supplierId, row.supplierId)).then((rows) => rows.map(toRow)),
           supplierStatement(db, row.supplierId),
+          ledgerLoad!,
         ]);
         const counted = perOrder.filter((order) => !ledger!.order(order.id)?.held);
         const t = supplierDepositTransactions;
@@ -367,6 +369,11 @@ export async function orderReport(db: Database, po: string, user: CurrentUser) {
           },
         };
       }),
+      // The credits that settled the order, with their payment or receipt details (shown with the payments section).
+      section("payments", async () => {
+        const settlement = (await ledgerLoad!).order(orderId);
+        return settlement ? (await sliceDetails(db, settlement.slices))(settlement.slices) : [];
+      }).then((list) => list ?? []),
     ]);
 
   const lines = lineRows.map((line) => ({ ...line, excess: Math.max(0, line.received - line.ordered), short: Math.max(0, line.ordered - line.received), pending: Math.max(0, line.ordered - line.received) }));
@@ -456,8 +463,7 @@ export async function orderReport(db: Database, po: string, user: CurrentUser) {
   steps.sort((a, b) => a.on.localeCompare(b.on));
 
   const paymentRows = paymentList?.map((payment) => ({ ...payment, recordedBy: orNull(payment.recordedBy) }));
-  const settlement = ledger?.order(orderId);
-  const slices = paymentRows && settlement ? (await sliceDetails(db, settlement.slices))(settlement.slices) : [];
+  const settlement = ledgerLoad ? (await ledgerLoad).order(orderId) : undefined;
   return {
     order: {
       id: row.id,

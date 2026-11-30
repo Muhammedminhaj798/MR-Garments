@@ -92,7 +92,18 @@ export function clearingRoutes({ db }: RouteContext) {
 
   // CLR-1. One row per arrived container (a clearing needs one), newest arrival first; KPIs over today in India.
   router.get("/clearings", requirePermission("clearing", "View"), async (_req, res) => {
-    const rows = await db
+    // The agents (active ones plus any on a clearing) do not depend on the rows: both load together.
+    const agentsQuery = db
+      .select({ id: clearingAgents.id, name: clearingAgents.name })
+      .from(clearingAgents)
+      .where(
+        or(
+          eq(clearingAgents.status, "Active"),
+          exists(db.select({ id: clearings.id }).from(clearings).where(eq(clearings.clearingAgentId, clearingAgents.id))),
+        ),
+      )
+      .orderBy(asc(clearingAgents.createdAt), asc(clearingAgents.name));
+    const rowsQuery = db
       .select({
         containerId: containers.id,
         number: containers.number,
@@ -124,6 +135,7 @@ export function clearingRoutes({ db }: RouteContext) {
       .leftJoin(warehouseReceipts, eq(warehouseReceipts.transportId, transports.id))
       .where(eq(containers.status, "arrived"))
       .orderBy(desc(sql`coalesce(${clearings.arrivedOn}, ${containers.eta})`), desc(containers.createdAt));
+    const [rows, agents] = await Promise.all([rowsQuery, agentsQuery]);
     const byContainer = await containerOrders(
       db,
       rows.map((row) => row.containerId),
@@ -142,16 +154,6 @@ export function clearingRoutes({ db }: RouteContext) {
     const since = addDays(todayInIndia(), -29);
     const cleared = list.filter((row) => row.status === "cleared" && row.clearedOn! >= since);
     const days = cleared.reduce((sum, row) => sum + daysBetween(row.arrivedOn!, row.clearedOn!), 0);
-    const agents = await db
-      .select({ id: clearingAgents.id, name: clearingAgents.name })
-      .from(clearingAgents)
-      .where(
-        or(
-          eq(clearingAgents.status, "Active"),
-          exists(db.select({ id: clearings.id }).from(clearings).where(eq(clearings.clearingAgentId, clearingAgents.id))),
-        ),
-      )
-      .orderBy(asc(clearingAgents.createdAt), asc(clearingAgents.name));
     res.json({
       kpis: {
         inClearingNow: list.filter((row) => row.status !== "cleared").length,

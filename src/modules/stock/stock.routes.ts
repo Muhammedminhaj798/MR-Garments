@@ -206,7 +206,8 @@ export function stockRoutes({ db }: RouteContext) {
 
   // REC-1. Main-line figures; totalSoFar counts this receipt and every one received before it (date, then entry time).
   router.get("/receipts", requirePermission("receiving", "View"), async (_req, res) => {
-    const rows = await db
+    // Three independent reads, together: the receipts, every receipt's lines, and the containers holding each line.
+    const rowsQuery = db
       .select({
         id: receipts.id,
         receivedOn: receipts.receivedOn,
@@ -238,7 +239,7 @@ export function stockRoutes({ db }: RouteContext) {
       .leftJoin(users, eq(users.id, receipts.receivedBy))
       .orderBy(desc(receipts.receivedOn), desc(receipts.createdAt));
     // Every receipt's lines, and the containers holding goods only that receipt covers: what REC-4 names when it refuses.
-    const lines = await db
+    const linesQuery = db
       .select({
         receiptId: receiptLines.receiptId,
         orderLineId: orderLines.id,
@@ -253,11 +254,12 @@ export function stockRoutes({ db }: RouteContext) {
       .innerJoin(orderLines, eq(orderLines.id, receiptLines.orderLineId))
       .innerJoin(items, eq(items.id, orderLines.itemId))
       .orderBy(asc(orderLines.position));
-    const held = await db
+    const heldQuery = db
       .selectDistinct({ orderLineId: containerLines.orderLineId, number: containers.number })
       .from(containerLines)
       .innerJoin(containers, eq(containers.id, containerLines.containerId))
       .orderBy(asc(containers.number));
+    const [rows, lines, held] = await Promise.all([rowsQuery, linesQuery, heldQuery]);
     const linesOf = new Map<string, typeof lines>();
     for (const line of lines) {
       if (!linesOf.has(line.receiptId)) linesOf.set(line.receiptId, []);
@@ -286,12 +288,12 @@ export function stockRoutes({ db }: RouteContext) {
   router.get("/receipts/options", requirePermission("receiving", "Enter"), async (req, res) => {
     const money = atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "View");
     const hidden = () => sql<null>`null`;
-    const offices = await db
+    const officesQuery = db
       .select({ id: locations.id, name: locations.name })
       .from(locations)
       .where(and(eq(locations.type, "China office"), eq(locations.status, "Active")))
       .orderBy(asc(locations.createdAt), asc(locations.name));
-    const rows = await db
+    const rowsQuery = db
       .select({
         orderId: orders.id,
         po: orders.poNumber,
@@ -315,6 +317,7 @@ export function stockRoutes({ db }: RouteContext) {
       .innerJoin(items, eq(items.id, orderLines.itemId))
       .where(inArray(orders.stage, [1, 2]))
       .orderBy(desc(orders.orderDate), desc(orders.createdAt), asc(orderLines.position));
+    const [offices, rows] = await Promise.all([officesQuery, rowsQuery]);
     // What the supplier is still owed for the order: the ledger's FIFO projection (null while held or not posted).
     const ledger = money ? await loadLedger(db, { supplierIds: [...new Set(rows.map((row) => row.supplierId))] }) : null;
     const byOrder = new Map<string, { orderId: string; po: string; supplier: string; supplierId: string; currency: Currency; orderValueCny: number | null; outstandingCny: number | null; lines: object[] }>();

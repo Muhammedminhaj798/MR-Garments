@@ -475,8 +475,13 @@ export function ordersRoutes({ db }: RouteContext) {
   // PAY-1. Every order's figures (newest first: the ledger's projection, its agent payments and next due), every
   // payment record (orderless and voided ones included, latest date first) and the ledger's accounts and totals (LED-2).
   router.get("/payments", requirePermission("payments", "View"), async (_req, res) => {
-    const [orderList, paymentList, ledger] = await Promise.all([orderRows(db, newestFirst), paymentQuery(db).orderBy(...newestPaymentsFirst), loadLedger(db)]);
-    const { accounts, totals } = await ledgerOverview(db, ledger);
+    const ledgerLoad = loadLedger(db);
+    const [orderList, paymentList, ledger, { accounts, totals }] = await Promise.all([
+      orderRows(db, newestFirst),
+      paymentQuery(db).orderBy(...newestPaymentsFirst),
+      ledgerLoad,
+      ledgerOverview(db, ledgerLoad),
+    ]);
     res.json({
       orders: orderList.map((row) => ({
         orderId: row.id,
