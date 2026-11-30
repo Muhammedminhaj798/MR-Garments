@@ -1,3 +1,4 @@
+import compression from "compression";
 import express from "express";
 import helmet from "helmet";
 
@@ -16,6 +17,8 @@ export function createApp(ctx: RouteContext) {
   // cookie is set when the browser used https.
   app.set("trust proxy", ctx.config.TRUST_PROXY);
   app.use(helmet()); // B9.18
+  // gzip/brotli for responses of 1 kB or more when the client accepts it (JSON lists are 10-16x smaller).
+  app.use(compression());
   app.use(express.json({ limit: "100kb" })); // B9.17
   app.use("/api", sameSiteOnly(ctx.config.APP_ORIGIN)); // B9.8
   app.use("/api", sessionMiddleware(ctx.pool, ctx.config));
