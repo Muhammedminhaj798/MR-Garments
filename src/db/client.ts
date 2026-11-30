@@ -18,13 +18,14 @@ let shared: ReturnType<typeof createDatabase> | undefined;
 
 /**
  * The process-wide pool for this worktree's database (DATABASE_URL), used by the server only. Each new connection to
- * Neon costs several round trips (TCP, TLS, startup, SCRAM), so idle connections stay open for 5 minutes instead of
- * pg-pool's 10 seconds; TCP keep-alive probes keep them from being dropped silently while idle. Up to 20 connections,
+ * Neon costs several round trips (TCP, TLS, startup, SCRAM), so idle connections stay open for 2 minutes instead of
+ * pg-pool's 10 seconds: long enough for the pauses between clicks, short enough that the pool is empty well before
+ * Neon's 5-minute scale-to-zero. TCP keep-alive probes keep them from being dropped silently while idle. Up to 20 connections,
  * because read-only requests run their independent queries together. Scripts and tests keep the defaults
  * (createDatabase), so they exit as soon as their work is done.
  */
 export function database() {
-  shared ??= createDatabase(config().DATABASE_URL, { max: 20, idleTimeoutMillis: 300_000, keepAlive: true, keepAliveInitialDelayMillis: 60_000 });
+  shared ??= createDatabase(config().DATABASE_URL, { max: 20, idleTimeoutMillis: 120_000, keepAlive: true, keepAliveInitialDelayMillis: 60_000 });
   return shared;
 }
 
