@@ -116,20 +116,32 @@ export function orderDetailRoutes({ db }: RouteContext) {
 
   router.get("/orders/:po", requirePermission("ordersView", "View"), async (req, res) => {
     const po = String(req.params.po);
-    const row = (await orderRows(db, [], byPo(po)))[0];
-    if (!row) throw notFound("Order");
-    const orderId = row.id;
     const { role, stages } = req.user!;
     // A section the user can't view is null (effective access below View), and its query never runs.
     const section = <T>(capability: Capability, query: () => Promise<T>) =>
       atLeast(effectiveAccess(role, stages, capability), "View") ? query() : Promise.resolve(null);
 
     const canPay = atLeast(effectiveAccess(role, stages, "payments"), "View");
-    const [supplier, lines, paymentList, receiptList, containerList, ledger, held] = await Promise.all([
+    // The order and its supplier as subqueries by PO, so the row and every section load together; an unknown PO is
+    // still 404 (checked once they are done: every read then found nothing).
+    const orderId = db.select({ id: orders.id }).from(orders).where(byPo(po));
+    const supplierId = db.select({ id: orders.supplierId }).from(orders).where(byPo(po));
+    // The containers holding some of the order's goods.
+    const carriers = db
+      .select({ id: containerLines.containerId })
+      .from(containerLines)
+      .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+      .where(inArray(orderLines.orderId, orderId));
+    // One promise (a query builder runs again each time it is awaited): the slices below wait for it too.
+    const rowLoad = orderRows(db, [], byPo(po)).execute();
+    // The supplier's ledger (its accounts and the FIFO projection of its orders): money, so the payments section's access.
+    const ledgerLoad = section("payments", () => loadLedger(db, { supplierIds: supplierId }));
+    const [[row], supplier, lines, paymentList, receiptList, containerList, ledger, held, slices] = await Promise.all([
+      rowLoad,
       db
         .select({ contactPerson: suppliers.contactPerson, phone: suppliers.phone, city: suppliers.city })
         .from(suppliers)
-        .where(eq(suppliers.id, row.supplierId)),
+        .where(inArray(suppliers.id, supplierId)),
       db
         .select({
           id: orderLines.id,
@@ -147,10 +159,10 @@ export function orderDetailRoutes({ db }: RouteContext) {
         })
         .from(orderLines)
         .innerJoin(items, eq(items.id, orderLines.itemId))
-        .where(eq(orderLines.orderId, orderId))
+        .where(inArray(orderLines.orderId, orderId))
         .orderBy(asc(orderLines.position)),
       // Order-linked rows only: legacy supplier payments recorded against this PO (a memo) and its agent payments.
-      section("payments", async () => (await paymentQuery(db, eq(payments.orderId, orderId)).orderBy(...oldestPaymentsFirst)).map(paymentRow)),
+      section("payments", async () => (await paymentQuery(db, inArray(payments.orderId, orderId)).orderBy(...oldestPaymentsFirst)).map(paymentRow)),
       section("receiving", async () => {
         const [list, lineList] = await Promise.all([
           db
@@ -166,7 +178,7 @@ export function orderDetailRoutes({ db }: RouteContext) {
             .from(receipts)
             .innerJoin(locations, eq(locations.id, receipts.locationId))
             .leftJoin(users, eq(users.id, receipts.receivedBy))
-            .where(eq(receipts.orderId, orderId))
+            .where(inArray(receipts.orderId, orderId))
             .orderBy(asc(receipts.receivedOn), asc(receipts.createdAt)),
           db
             .select({
@@ -179,7 +191,7 @@ export function orderDetailRoutes({ db }: RouteContext) {
             .from(receiptLines)
             .innerJoin(orderLines, eq(orderLines.id, receiptLines.orderLineId))
             .innerJoin(items, eq(items.id, orderLines.itemId))
-            .where(eq(orderLines.orderId, orderId))
+            .where(inArray(orderLines.orderId, orderId))
             .orderBy(asc(orderLines.position)),
         ]);
         return list.map((receipt) => ({
@@ -191,41 +203,39 @@ export function orderDetailRoutes({ db }: RouteContext) {
       }),
       section("containers", async () => {
         // Only this order's lines; a container shared with other orders shows just this order's goods.
-        const lineList = await db
-          .select({
-            containerId: containerLines.containerId,
-            orderLineId: containerLines.orderLineId,
-            item: items.name,
-            unit: unitSymbol,
-            bundles: containerLines.bundles,
-            quantity: containerLines.quantity,
-          })
-          .from(containerLines)
-          .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
-          .innerJoin(items, eq(items.id, orderLines.itemId))
-          .where(eq(orderLines.orderId, orderId))
-          .orderBy(asc(orderLines.position));
-        if (lineList.length === 0) return [];
-        const list = await db
-          .select({
-            id: containers.id,
-            number: containers.number,
-            status: containers.status,
-            terms: containers.terms,
-            agentId: shippingAgents.id,
-            agentName: shippingAgents.name,
-            loadedOn: containers.loadedOn,
-            sailedOn: containers.sailedOn,
-            eta: containers.eta,
-          })
-          .from(containers)
-          .innerJoin(shippingAgents, eq(shippingAgents.id, containers.shippingAgentId))
-          .where(inArray(containers.id, [...new Set(lineList.map((line) => line.containerId))]))
-          .orderBy(asc(containers.loadedOn), asc(containers.createdAt));
-        const pos = await containerOrders(
-          db,
-          list.map((container) => container.id),
-        );
+        const [lineList, list, pos] = await Promise.all([
+          db
+            .select({
+              containerId: containerLines.containerId,
+              orderLineId: containerLines.orderLineId,
+              item: items.name,
+              unit: unitSymbol,
+              bundles: containerLines.bundles,
+              quantity: containerLines.quantity,
+            })
+            .from(containerLines)
+            .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+            .innerJoin(items, eq(items.id, orderLines.itemId))
+            .where(inArray(orderLines.orderId, orderId))
+            .orderBy(asc(orderLines.position)),
+          db
+            .select({
+              id: containers.id,
+              number: containers.number,
+              status: containers.status,
+              terms: containers.terms,
+              agentId: shippingAgents.id,
+              agentName: shippingAgents.name,
+              loadedOn: containers.loadedOn,
+              sailedOn: containers.sailedOn,
+              eta: containers.eta,
+            })
+            .from(containers)
+            .innerJoin(shippingAgents, eq(shippingAgents.id, containers.shippingAgentId))
+            .where(inArray(containers.id, carriers))
+            .orderBy(asc(containers.loadedOn), asc(containers.createdAt)),
+          containerOrders(db, carriers),
+        ]);
         return list.map(({ agentId, agentName, ...container }) => ({
           ...container,
           agent: { id: agentId, name: agentName },
@@ -236,13 +246,17 @@ export function orderDetailRoutes({ db }: RouteContext) {
             .map((line) => ({ orderLineId: line.orderLineId, item: line.item, unit: line.unit, bundles: line.bundles, quantity: line.quantity })),
         }));
       }),
-      // The supplier's ledger (its accounts and the FIFO projection of its orders): money, so the payments section's access.
-      section("payments", () => loadLedger(db, { supplierIds: [row.supplierId] })),
+      ledgerLoad,
       canPay ? null : heldAccounts(db),
+      // The credits that settled the order, as soon as the order and the ledger are in.
+      Promise.all([rowLoad, ledgerLoad]).then(async ([[found], loaded]) => {
+        const settlement = found && loaded?.order(found.id);
+        return settlement ? (await sliceDetails(db, settlement.slices))(settlement.slices) : null;
+      }),
     ]);
-    const settlement = ledger?.order(orderId);
+    if (!row) throw notFound("Order");
+    const settlement = ledger?.order(row.id);
     const account = ledger?.account(row.supplierId, row.currency);
-    const slices = settlement ? (await sliceDetails(db, settlement.slices))(settlement.slices) : null;
 
     res.json({
       id: row.id,

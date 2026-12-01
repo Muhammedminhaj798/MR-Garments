@@ -234,9 +234,11 @@ export const orderColumns = {
 export const newestFirst = [desc(orders.orderDate), sql`${poValue} desc nulls last`, desc(orders.poNumber)];
 
 // ponytail: per-order subqueries over every order; add paging or a stage filter when orders reach the thousands.
-export function orderRows(db: Database, orderBy: SQL[], where?: SQL) {
+/** `keys`: only those columns (each one's subquery runs per row), every column when omitted. */
+export function orderRows<K extends keyof typeof orderColumns = keyof typeof orderColumns>(db: Database, orderBy: SQL[], where?: SQL, keys?: K[]) {
+  const columns = (keys ? Object.fromEntries(keys.map((key) => [key, orderColumns[key]])) : orderColumns) as Pick<typeof orderColumns, K>;
   return db
-    .select(orderColumns)
+    .select(columns)
     .from(orders)
     .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
     .innerJoin(main, and(eq(main.orderId, orders.id), eq(main.position, 0)))
@@ -312,7 +314,10 @@ export function ordersRoutes({ db }: RouteContext) {
 
   // ORD-2. What the new-order form offers; readable by anyone who can open Orders (no Settings access needed).
   router.get("/orders/options", requirePermission("ordersView", "View"), async (req, res) => {
-    const [po, supplierRows, itemRows, agents] = await Promise.all([
+    const active = eq(suppliers.status, "Active");
+    // Each supplier's ledger balances (docs/unified-ledger.md), and whether its current currency's account is held
+    // (ORD-3 refuses an order into a held account): the ledger of the active suppliers, read beside the list.
+    const [po, supplierRows, itemRows, agents, ledger] = await Promise.all([
       nextPo(db),
       db
         .select({
@@ -326,7 +331,7 @@ export function ordersRoutes({ db }: RouteContext) {
           exchangeRate: suppliers.exchangeRate,
         })
         .from(suppliers)
-        .where(eq(suppliers.status, "Active"))
+        .where(active)
         .orderBy(asc(suppliers.createdAt), asc(suppliers.name)),
       db
         // `price`: the item's default rate per unit, which the form offers for the line (null when none is set).
@@ -339,10 +344,8 @@ export function ordersRoutes({ db }: RouteContext) {
         .from(shippingAgents)
         .where(eq(shippingAgents.status, "Active"))
         .orderBy(asc(shippingAgents.createdAt), asc(shippingAgents.name)),
+      loadLedger(db, { supplierIds: db.select({ id: suppliers.id }).from(suppliers).where(active) }),
     ]);
-    // Each supplier's ledger balances (docs/unified-ledger.md), and whether its current currency's account is held
-    // (ORD-3 refuses an order into a held account).
-    const ledger = await loadLedger(db, { supplierIds: supplierRows.map((row) => row.id) });
     // Money, so only with payments View (as ORD-1's figures); `held` is not money (ORD-3 refuses a held account).
     const canPay = atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "View");
     res.json({
@@ -448,7 +451,16 @@ export function ordersRoutes({ db }: RouteContext) {
   router.get("/deliveries", requirePermission("calendar", "View"), async (_req, res) => {
     const lineReceived = sql`(select coalesce(sum(${receiptLines.quantity}), 0) from ${receiptLines} where ${receiptLines.orderLineId} = ${orderLines.id})`;
     const [rows, received] = await Promise.all([
-      orderRows(db, [asc(orders.deliveryDate), asc(poValue), asc(orders.poNumber)], lte(orders.stage, 2)),
+      orderRows(db, [asc(orders.deliveryDate), asc(poValue), asc(orders.poNumber)], lte(orders.stage, 2), [
+        "id",
+        "po",
+        "supplierName",
+        "item",
+        "quantity",
+        "unit",
+        "received",
+        "deliveryDate",
+      ]),
       db
         .select({ orderId: orderLines.orderId, full: sql<boolean>`bool_and(${lineReceived} >= ${orderLines.quantity})` })
         .from(orderLines)
@@ -477,7 +489,21 @@ export function ordersRoutes({ db }: RouteContext) {
   router.get("/payments", requirePermission("payments", "View"), async (_req, res) => {
     const ledgerLoad = loadLedger(db);
     const [orderList, paymentList, ledger, { accounts, totals }] = await Promise.all([
-      orderRows(db, newestFirst),
+      // Only what the rows below send (and orderSettlement reads).
+      orderRows(db, newestFirst, undefined, [
+        "id",
+        "po",
+        "supplierId",
+        "supplierName",
+        "currency",
+        "supplierRate",
+        "orderValueCny",
+        "poValueCny",
+        "depositRequiredCny",
+        "agentPaidCny",
+        "agentPaidInr",
+        "nextDue",
+      ]),
       paymentQuery(db).orderBy(...newestPaymentsFirst),
       ledgerLoad,
       ledgerOverview(db, ledgerLoad),
