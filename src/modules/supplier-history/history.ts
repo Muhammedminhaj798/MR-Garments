@@ -126,6 +126,17 @@ async function supplierOr404(db: Database, id: string) {
   if (!row) throw notFound("Supplier");
   return row;
 }
+/**
+ * The supplier (404 for a malformed or unknown id) and `read`'s result. The reads start beside the supplier's 404 check,
+ * which still answers first (their error is ignored when it does).
+ */
+async function withSupplier<T>(db: Database, id: string, read: () => Promise<T>) {
+  if (!z.uuid().safeParse(id).success) throw notFound("Supplier");
+  const reading = Promise.resolve().then(read);
+  reading.catch(() => undefined);
+  const supplier = await supplierOr404(db, id);
+  return [supplier, await reading] as const;
+}
 /** The few supplier facts every section answers with (the profile's header needs no second request). */
 const brief = (row: Awaited<ReturnType<typeof supplierOr404>>) => ({ id: row.id, name: row.name, code: row.code, status: row.status });
 
@@ -133,35 +144,36 @@ const brief = (row: Awaited<ReturnType<typeof supplierOr404>>) => ({ id: row.id,
 // SH-1 Overview: the live accounts apart from the historical totals, per currency.
 
 export async function supplierOverview(db: Database, supplierId: string) {
-  const supplier = await supplierOr404(db, supplierId);
-  const [ledger, { report }, credits, holdRows, counts] = await Promise.all([
-    loadLedger(db, { supplierIds: [supplierId] }),
-    buildOrderReports(db, orderReportsQuery.parse({ supplierId })),
-    // The ledger's own payment credits and voids (legacy advance receipts included): the active total is their sum.
-    db
-      .select({
-        currency: entries.currency,
-        entryType: entries.entryType,
-        total: sql<number>`sum(${entries.amount})`.mapWith(Number),
-        count: sql<number>`count(*)`.mapWith(Number),
-        first: sql<string | null>`min(${entries.entryDate})::text`,
-        last: sql<string | null>`max(${entries.entryDate})::text`,
-      })
-      .from(entries)
-      .where(and(eq(entries.supplierId, supplierId), inArray(entries.entryType, ["payment", "payment_void", "adjustment"])))
-      .groupBy(entries.currency, entries.entryType),
-    db.select({ currency: holds.currency, reason: holds.reason, since: holds.createdAt }).from(holds).where(eq(holds.supplierId, supplierId)),
-    db
-      .select({
-        receipts: sql<number>`(select count(*) from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`.mapWith(Number),
-        firstReceipt: sql<string | null>`(select min(r.received_on)::text from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`,
-        lastReceipt: sql<string | null>`(select max(r.received_on)::text from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`,
-        firstOrder: sql<string | null>`(select min(order_date)::text from ${orders} where supplier_id = ${supplierId})`,
-        lastOrder: sql<string | null>`(select max(order_date)::text from ${orders} where supplier_id = ${supplierId})`,
-        agentPayments: sql<number>`(select count(*) from ${payments} p join ${orders} o on o.id = p.order_id where p.payee_role = 'agent' and o.supplier_id = ${supplierId})`.mapWith(Number),
-      })
-      .from(sql`(select 1) one`),
-  ]);
+  const [supplier, [ledger, { report }, credits, holdRows, counts]] = await withSupplier(db, supplierId, () =>
+    Promise.all([
+      loadLedger(db, { supplierIds: [supplierId] }),
+      buildOrderReports(db, orderReportsQuery.parse({ supplierId })),
+      // The ledger's own payment credits and voids (legacy advance receipts included): the active total is their sum.
+      db
+        .select({
+          currency: entries.currency,
+          entryType: entries.entryType,
+          total: sql<number>`sum(${entries.amount})`.mapWith(Number),
+          count: sql<number>`count(*)`.mapWith(Number),
+          first: sql<string | null>`min(${entries.entryDate})::text`,
+          last: sql<string | null>`max(${entries.entryDate})::text`,
+        })
+        .from(entries)
+        .where(and(eq(entries.supplierId, supplierId), inArray(entries.entryType, ["payment", "payment_void", "adjustment"])))
+        .groupBy(entries.currency, entries.entryType),
+      db.select({ currency: holds.currency, reason: holds.reason, since: holds.createdAt }).from(holds).where(eq(holds.supplierId, supplierId)),
+      db
+        .select({
+          receipts: sql<number>`(select count(*) from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`.mapWith(Number),
+          firstReceipt: sql<string | null>`(select min(r.received_on)::text from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`,
+          lastReceipt: sql<string | null>`(select max(r.received_on)::text from ${receipts} r join ${orders} o on o.id = r.order_id where o.supplier_id = ${supplierId})`,
+          firstOrder: sql<string | null>`(select min(order_date)::text from ${orders} where supplier_id = ${supplierId})`,
+          lastOrder: sql<string | null>`(select max(order_date)::text from ${orders} where supplier_id = ${supplierId})`,
+          agentPayments: sql<number>`(select count(*) from ${payments} p join ${orders} o on o.id = p.order_id where p.payee_role = 'agent' and o.supplier_id = ${supplierId})`.mapWith(Number),
+        })
+        .from(sql`(select 1) one`),
+    ]),
+  );
   const heldSet = new Set(holdRows.map((row) => row.currency));
   const currencies = [...new Set([...report.summary.byCurrency.map((t) => t.currency), ...credits.map((c) => c.currency), ...accountsView(ledger, supplierId).map((a) => a.currency)])].sort(compareCurrencies);
   const pick = (currency: string, type: string) => credits.find((c) => c.currency === currency && c.entryType === type);
@@ -207,11 +219,12 @@ export async function supplierOverview(db: Database, supplierId: string) {
  * parts as SH-1, without SH-1's historical totals (an order report of every order), so a tab never computes them twice.
  */
 export async function supplierHeader(db: Database, supplierId: string) {
-  const supplier = await supplierOr404(db, supplierId);
-  const [ledger, holdRows] = await Promise.all([
-    loadLedger(db, { supplierIds: [supplierId] }),
-    db.select({ currency: holds.currency, reason: holds.reason, since: holds.createdAt }).from(holds).where(eq(holds.supplierId, supplierId)),
-  ]);
+  const [supplier, [ledger, holdRows]] = await withSupplier(db, supplierId, () =>
+    Promise.all([
+      loadLedger(db, { supplierIds: [supplierId] }),
+      db.select({ currency: holds.currency, reason: holds.reason, since: holds.createdAt }).from(holds).where(eq(holds.supplierId, supplierId)),
+    ]),
+  );
   return {
     supplier: { ...supplier, rateUpdatedAt: supplier.rateUpdatedAt?.toISOString() ?? null, createdAt: supplier.createdAt.toISOString() },
     accounts: accountsView(ledger, supplierId),
@@ -223,11 +236,13 @@ export async function supplierHeader(db: Database, supplierId: string) {
 // SH-2 Orders: RPT-S1's rows of the supplier (the same figures as the Order Report), paged.
 
 export async function supplierHistoryOrders(db: Database, supplierId: string, q: z.infer<typeof ordersQuery>) {
-  const supplier = brief(await supplierOr404(db, supplierId));
-  const [result, protections] = await Promise.all([
-    supplierOrders(db, orderReportsQuery.parse({ supplierId, po: q.q, from: q.from, to: q.to, status: q.status })),
-    db.select({ orderId: finalCostProtections.orderId, at: finalCostProtections.protectedAt }).from(finalCostProtections).where(eq(finalCostProtections.supplierId, supplierId)),
-  ]);
+  const [found, [result, protections]] = await withSupplier(db, supplierId, () =>
+    Promise.all([
+      supplierOrders(db, orderReportsQuery.parse({ supplierId, po: q.q, from: q.from, to: q.to, status: q.status })),
+      db.select({ orderId: finalCostProtections.orderId, at: finalCostProtections.protectedAt }).from(finalCostProtections).where(eq(finalCostProtections.supplierId, supplierId)),
+    ]),
+  );
+  const supplier = brief(found);
   const protectedAt = new Map(protections.map((row) => [row.orderId, row.at.toISOString()]));
   const group = result.suppliers[0];
   const rows = (group?.rows ?? []).map((row) => ({ ...row, protectedAt: protectedAt.get(row.id) ?? null }));
@@ -241,33 +256,35 @@ export async function supplierHistoryOrders(db: Database, supplierId: string, q:
 const supplierOfPayment = sql`coalesce(${payments.supplierId}, ${orders.supplierId})`;
 
 export async function supplierHistoryPayments(db: Database, supplierId: string, q: z.infer<typeof paymentsQuery>) {
-  const supplier = brief(await supplierOr404(db, supplierId));
-  const [paymentRows, postings, advanceCredits, ledger, orderPos] = await Promise.all([
-    paymentQuery(db, and(sql`${supplierOfPayment} = ${supplierId}`, eq(payments.payeeRole, "supplier"))).orderBy(...newestPaymentsFirst),
-    db
-      .select({ id: entries.id, paymentId: entries.paymentId, entryType: entries.entryType, amount: entries.amount, origin: entries.origin, notes: entries.notes, createdAt: entries.createdAt })
-      .from(entries)
-      .where(and(eq(entries.supplierId, supplierId), isNotNull(entries.paymentId))),
-    db
-      .select({
-        entryId: entries.id,
-        advanceId: advances.id,
-        currency: entries.currency,
-        amount: entries.amount,
-        entryDate: entries.entryDate,
-        origin: entries.origin,
-        createdAt: entries.createdAt,
-        mode: advances.mode,
-        reference: advances.reference,
-        notes: advances.notes,
-        rate: advances.exchangeRate,
-      })
-      .from(entries)
-      .innerJoin(advances, eq(advances.id, entries.advanceEntryId))
-      .where(eq(entries.supplierId, supplierId)),
-    loadLedger(db, { supplierIds: [supplierId] }),
-    db.select({ id: orders.id, po: orders.poNumber }).from(orders).where(eq(orders.supplierId, supplierId)),
-  ]);
+  const [found, [paymentRows, postings, advanceCredits, ledger, orderPos]] = await withSupplier(db, supplierId, () =>
+    Promise.all([
+      paymentQuery(db, and(sql`${supplierOfPayment} = ${supplierId}`, eq(payments.payeeRole, "supplier"))).orderBy(...newestPaymentsFirst),
+      db
+        .select({ id: entries.id, paymentId: entries.paymentId, entryType: entries.entryType, amount: entries.amount, origin: entries.origin, notes: entries.notes, createdAt: entries.createdAt })
+        .from(entries)
+        .where(and(eq(entries.supplierId, supplierId), isNotNull(entries.paymentId))),
+      db
+        .select({
+          entryId: entries.id,
+          advanceId: advances.id,
+          currency: entries.currency,
+          amount: entries.amount,
+          entryDate: entries.entryDate,
+          origin: entries.origin,
+          createdAt: entries.createdAt,
+          mode: advances.mode,
+          reference: advances.reference,
+          notes: advances.notes,
+          rate: advances.exchangeRate,
+        })
+        .from(entries)
+        .innerJoin(advances, eq(advances.id, entries.advanceEntryId))
+        .where(eq(entries.supplierId, supplierId)),
+      loadLedger(db, { supplierIds: [supplierId] }),
+      db.select({ id: orders.id, po: orders.poNumber }).from(orders).where(eq(orders.supplierId, supplierId)),
+    ]),
+  );
+  const supplier = brief(found);
   // The live FIFO projection, read backwards: which order each credit settles now.
   const poOf = new Map(orderPos.map((row) => [row.id, row.po]));
   const settles = new Map<string, { po: string; amount: number }[]>();
@@ -348,28 +365,31 @@ export async function supplierHistoryPayments(db: Database, supplierId: string, 
 // lines and the India warehouse's split per line. A deleted receipt is not kept anywhere: it is not listed.
 
 export async function supplierHistoryReceipts(db: Database, supplierId: string, q: z.infer<typeof receiptsQuery>) {
-  const supplier = brief(await supplierOr404(db, supplierId));
-  const receiptRows = await db
-    .select({
-      id: receipts.id,
-      orderId: receipts.orderId,
-      po: orders.poNumber,
-      currency: orders.currency,
-      receivedOn: receipts.receivedOn,
-      location: locations.name,
-      // The signed-in user who recorded the receipt (REC-1 stores their id; every screen shows it as "Received by").
-      receivedBy: sql<string | null>`${author.name}`,
-      bundles: receipts.bundles,
-      deliveryNote: receipts.deliveryNote,
-      shortRemark: receipts.shortRemark,
-      recordedAt: receipts.createdAt,
-    })
-    .from(receipts)
-    .innerJoin(orders, eq(orders.id, receipts.orderId))
-    .innerJoin(locations, eq(locations.id, receipts.locationId))
-    .leftJoin(author, eq(author.id, receipts.receivedBy))
-    .where(eq(orders.supplierId, supplierId))
-    .orderBy(desc(receipts.receivedOn), desc(receipts.createdAt), desc(receipts.id));
+  const [found, receiptRows] = await withSupplier(db, supplierId, () =>
+    db
+      .select({
+        id: receipts.id,
+        orderId: receipts.orderId,
+        po: orders.poNumber,
+        currency: orders.currency,
+        receivedOn: receipts.receivedOn,
+        location: locations.name,
+        // The signed-in user who recorded the receipt (REC-1 stores their id; every screen shows it as "Received by").
+        receivedBy: sql<string | null>`${author.name}`,
+        bundles: receipts.bundles,
+        deliveryNote: receipts.deliveryNote,
+        shortRemark: receipts.shortRemark,
+        recordedAt: receipts.createdAt,
+      })
+      .from(receipts)
+      .innerJoin(orders, eq(orders.id, receipts.orderId))
+      .innerJoin(locations, eq(locations.id, receipts.locationId))
+      .leftJoin(author, eq(author.id, receipts.receivedBy))
+      .where(eq(orders.supplierId, supplierId))
+      .orderBy(desc(receipts.receivedOn), desc(receipts.createdAt), desc(receipts.id))
+      .execute(),
+  );
+  const supplier = brief(found);
   const kept = receiptRows.filter((row) => inRange(row.receivedOn, q) && matches(q.q, row.po, row.deliveryNote, row.receivedBy, row.shortRemark));
   const paged = pageOf(kept, q);
   const ids = paged.rows.map((row) => row.id);
@@ -425,47 +445,46 @@ export async function supplierHistoryReceipts(db: Database, supplierId: string, 
 // agent (sea-freight) payments apart from the supplier's, and the container-level clearing and transport records.
 
 export async function supplierHistoryLandedCost(db: Database, supplierId: string, q: z.infer<typeof landedCostQuery>) {
-  if (!z.uuid().safeParse(supplierId).success) throw notFound("Supplier");
-  // The reads start beside the supplier's 404 check, which still answers first (their error is ignored when it does).
-  const reading = Promise.resolve().then(() =>
+  // The containers carrying any of the supplier's orders: their clearing and transport records load with the rest (each
+  // listed container's are looked up by its number below).
+  const carriers = db
+    .select({ id: containerLines.containerId })
+    .from(containerLines)
+    .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+    .innerJoin(orders, eq(orders.id, orderLines.orderId))
+    .where(eq(orders.supplierId, supplierId));
+  const [found, [result, protections, agentRows, clearingRows, tripRows]] = await withSupplier(db, supplierId, () =>
     Promise.all([
       supplierOrders(db, orderReportsQuery.parse({ supplierId, po: q.q, from: q.from, to: q.to })),
       db.select({ orderId: finalCostProtections.orderId, at: finalCostProtections.protectedAt }).from(finalCostProtections).where(eq(finalCostProtections.supplierId, supplierId)),
       paymentQuery(db, and(eq(orders.supplierId, supplierId), eq(payments.payeeRole, "agent"))).orderBy(...newestPaymentsFirst),
+      db
+        .select({
+          container: containers.number,
+          status: clearings.status,
+          billOfEntry: clearings.billOfEntry,
+          clearedOn: clearings.clearedOn,
+          customsDutyInr: clearings.customsDutyInr,
+          otherDutiesInr: clearings.otherDutiesInr,
+          agentChargesInr: clearings.agentChargesInr,
+          portChargesInr: clearings.portChargesInr,
+        })
+        .from(clearings)
+        .innerJoin(containers, eq(containers.id, clearings.containerId))
+        .where(inArray(containers.id, carriers)),
+      db
+        .select({ container: containers.number, status: transports.status, lrNumber: transports.lrNumber, unloadedOn: transports.unloadedOn, freightInr: transports.freightInr, handlingInr: transports.handlingInr })
+        .from(transports)
+        .innerJoin(containers, eq(containers.id, transports.containerId))
+        .where(inArray(containers.id, carriers)),
     ]),
   );
-  reading.catch(() => undefined);
-  const supplier = brief(await supplierOr404(db, supplierId));
-  const [result, protections, agentRows] = await reading;
+  const supplier = brief(found);
   const protectedAt = new Map(protections.map((row) => [row.orderId, row.at.toISOString()]));
   const rows = (result.suppliers[0]?.rows ?? []).filter(
     (row) => !q.status || (q.status === "none" ? row.landedCost === null : row.landedCost !== null && row.landedCost.final === (q.status === "final")),
   );
   const paged = pageOf(rows, q);
-  const containerNumbers = [...new Set(paged.rows.flatMap((row) => row.containers.map((c) => c.number)))];
-  const [clearingRows, tripRows] = containerNumbers.length
-    ? await Promise.all([
-        db
-          .select({
-            container: containers.number,
-            status: clearings.status,
-            billOfEntry: clearings.billOfEntry,
-            clearedOn: clearings.clearedOn,
-            customsDutyInr: clearings.customsDutyInr,
-            otherDutiesInr: clearings.otherDutiesInr,
-            agentChargesInr: clearings.agentChargesInr,
-            portChargesInr: clearings.portChargesInr,
-          })
-          .from(clearings)
-          .innerJoin(containers, eq(containers.id, clearings.containerId))
-          .where(inArray(containers.number, containerNumbers)),
-        db
-          .select({ container: containers.number, status: transports.status, lrNumber: transports.lrNumber, unloadedOn: transports.unloadedOn, freightInr: transports.freightInr, handlingInr: transports.handlingInr })
-          .from(transports)
-          .innerJoin(containers, eq(containers.id, transports.containerId))
-          .where(inArray(containers.number, containerNumbers)),
-      ])
-    : [[], []];
   const agents = agentRows.map((raw) => ({ ...paymentRow(raw), recordedBy: raw.recordedBy || null }));
   return {
     supplier,
@@ -527,19 +546,18 @@ const valueChangeCause = (notes: string) =>
 
 export async function supplierEvents(db: Database, scope: { supplierId?: string }) {
   const bySupplier = (column: SQL | typeof orders.supplierId) => (scope.supplierId ? sql`${column} = ${scope.supplierId}` : undefined);
-  const supplierRows = await db
-    .select({ id: suppliers.id, name: suppliers.name, code: suppliers.code, createdAt: suppliers.createdAt, createdBy: suppliers.createdBy, actor: author.name })
-    .from(suppliers)
-    .leftJoin(author, eq(author.id, suppliers.createdBy))
-    .where(scope.supplierId ? eq(suppliers.id, scope.supplierId) : undefined);
-  const supplierOf = new Map(supplierRows.map((row) => [row.id, { id: row.id, name: row.name, code: row.code }]));
   const containerSuppliers = sql`(select distinct ${orders.supplierId} as supplier_id, ${containerLines.containerId} as container_id from ${containerLines}
     join ${orderLines} on ${orderLines.id} = ${containerLines.orderLineId} join ${orders} on ${orders.id} = ${orderLines.orderId})`;
   const posOf = (containerId: SQL) =>
     sql<string>`(select string_agg(distinct ${orders.poNumber}, ', ') from ${containerLines} join ${orderLines} on ${orderLines.id} = ${containerLines.orderLineId}
       join ${orders} on ${orders.id} = ${orderLines.orderId} where ${containerLines.containerId} = ${containerId} and ${orders.supplierId} = cs.supplier_id)`;
 
-  const [ledgerRows, holdRows, orderRows, receiptRows, receiptLineRows, agentRows, containerRows, clearingRows, tripRows, stockRows, protectionRows] = await Promise.all([
+  const [supplierRows, ledgerRows, holdRows, orderRows, receiptRows, receiptLineRows, agentRows, containerRows, clearingRows, tripRows, stockRows, protectionRows] = await Promise.all([
+    db
+      .select({ id: suppliers.id, name: suppliers.name, code: suppliers.code, createdAt: suppliers.createdAt, createdBy: suppliers.createdBy, actor: author.name })
+      .from(suppliers)
+      .leftJoin(author, eq(author.id, suppliers.createdBy))
+      .where(scope.supplierId ? eq(suppliers.id, scope.supplierId) : undefined),
     db
       .select({
         id: entries.id,
@@ -622,6 +640,7 @@ export async function supplierEvents(db: Database, scope: { supplierId?: string 
       .where(bySupplier(sql`${finalCostProtections.supplierId}`)),
   ]);
 
+  const supplierOf = new Map(supplierRows.map((row) => [row.id, { id: row.id, name: row.name, code: row.code }]));
   const held = new Set(holdRows.map((row) => `${row.supplierId} ${row.currency}`));
   const supplier = (id: string) => supplierOf.get(id) ?? { id, name: "", code: "" };
   const events: HistoryEvent[] = [];
@@ -754,8 +773,8 @@ export function filterEvents(events: HistoryEvent[], q: z.infer<typeof eventsQue
 }
 
 export async function supplierHistoryEvents(db: Database, supplierId: string, q: z.infer<typeof eventsQuery>) {
-  const supplier = brief(await supplierOr404(db, supplierId));
-  return { supplier, ...filterEvents(await supplierEvents(db, { supplierId }), q) };
+  const [found, events] = await withSupplier(db, supplierId, () => supplierEvents(db, { supplierId }));
+  return { supplier: brief(found), ...filterEvents(events, q) };
 }
 
 /** RPT-SH: the timeline of one supplier or of every supplier, with the page's select options and the filter echo. */

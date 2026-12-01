@@ -131,29 +131,31 @@ export function depositsRoutes({ db }: RouteContext) {
   router.get("/suppliers/:supplierId/deposits", requirePermission("payments", "View"), async (req, res) => {
     const supplierId = String(req.params.supplierId);
     if (!isUuid(supplierId)) throw notFound("Supplier");
-    const [supplier] = await db
-      .select({
-        id: suppliers.id,
-        name: suppliers.name,
-        contactPerson: suppliers.contactPerson,
-        phone: suppliers.phone,
-        city: suppliers.city,
-        currency: suppliers.currency,
-        exchangeRate: suppliers.exchangeRate,
-        status: suppliers.status,
-      })
-      .from(suppliers)
-      .where(eq(suppliers.id, supplierId));
+    // The supplier, its deposits and their transactions together; an unknown supplier is 404 once they are in.
+    const [[supplier], depositList, transactions] = await Promise.all([
+      db
+        .select({
+          id: suppliers.id,
+          name: suppliers.name,
+          contactPerson: suppliers.contactPerson,
+          phone: suppliers.phone,
+          city: suppliers.city,
+          currency: suppliers.currency,
+          exchangeRate: suppliers.exchangeRate,
+          status: suppliers.status,
+        })
+        .from(suppliers)
+        .where(eq(suppliers.id, supplierId)),
+      depositRows(db, eq(supplierDeposits.supplierId, supplierId)),
+      db
+        .select({ ...transactionColumns, depositId: t.depositId })
+        .from(t)
+        .innerJoin(supplierDeposits, eq(supplierDeposits.id, t.depositId))
+        .where(eq(supplierDeposits.supplierId, supplierId))
+        .orderBy(desc(t.paidOn), desc(t.createdAt), desc(t.id)),
+    ]);
     if (!supplier) throw notFound("Supplier");
-    const deposits = (await depositRows(db, eq(supplierDeposits.supplierId, supplierId))).map(toRow);
-    const transactions = deposits.length
-      ? await db
-          .select({ ...transactionColumns, depositId: t.depositId })
-          .from(t)
-          .innerJoin(supplierDeposits, eq(supplierDeposits.id, t.depositId))
-          .where(eq(supplierDeposits.supplierId, supplierId))
-          .orderBy(desc(t.paidOn), desc(t.createdAt), desc(t.id))
-      : [];
+    const deposits = depositList.map(toRow);
     res.json({
       supplier,
       summary: summarise(deposits),

@@ -282,10 +282,13 @@ export function ledgerRoutes({ db }: RouteContext) {
   // LED-1. One supplier's ledger: its accounts (one per currency, held ones without figures), every entry newest first
   // with the running balance, the FIFO projection of its live orders (oldest first) and the held accounts' raw records.
   router.get("/suppliers/:supplierId/ledger", requirePermission("payments", "View"), async (req, res) => {
-    const supplier = await supplierOf(String(req.params.supplierId));
-    const [ledger, entries, orderRows, holdRows] = await Promise.all([
-      loadLedger(db, { supplierIds: [supplier.id] }),
-      supplierStatement(db, supplier.id),
+    // The supplier (404 when unknown) and its reads together, by the id asked for (a uuid compares in any letter case).
+    const id = String(req.params.supplierId);
+    if (!isUuid(id)) throw notFound("Supplier");
+    const [supplier, ledger, entries, orderRows, holdRows] = await Promise.all([
+      supplierOf(id),
+      loadLedger(db, { supplierIds: [id] }),
+      supplierStatement(db, id),
       db
         .select({
           id: orders.id,
@@ -302,10 +305,10 @@ export function ledgerRoutes({ db }: RouteContext) {
         })
         .from(orders)
         .leftJoin(orderLines, eq(orderLines.orderId, orders.id))
-        .where(eq(orders.supplierId, supplier.id))
+        .where(eq(orders.supplierId, id))
         .groupBy(orders.id)
         .orderBy(asc(orders.orderDate), asc(orders.createdAt), asc(orders.id)),
-      db.select({ currency: holds.currency, reason: holds.reason }).from(holds).where(eq(holds.supplierId, supplier.id)),
+      db.select({ currency: holds.currency, reason: holds.reason }).from(holds).where(eq(holds.supplierId, id)),
     ]);
     res.json({
       supplier,

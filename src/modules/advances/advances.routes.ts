@@ -30,32 +30,35 @@ export function advancesRoutes({ db }: RouteContext) {
   router.get("/suppliers/:supplierId/advances", requirePermission("payments", "View"), async (req, res) => {
     const id = String(req.params.supplierId);
     if (!isUuid(id)) throw notFound("Supplier");
-    const [supplier] = await db.select({ id: suppliers.id, name: suppliers.name, currency: suppliers.currency }).from(suppliers).where(eq(suppliers.id, id));
+    // The supplier and its entries together; an unknown supplier is 404 once they are in.
+    const [[supplier], entries] = await Promise.all([
+      db.select({ id: suppliers.id, name: suppliers.name, currency: suppliers.currency }).from(suppliers).where(eq(suppliers.id, id)),
+      db
+        .select({
+          id: a.id,
+          kind: a.kind,
+          amount: a.amount,
+          currency: a.currency,
+          exchangeRate: a.exchangeRate,
+          amountInr: sql<number>`round(${a.amount} * ${a.exchangeRate}, 2)`.mapWith(Number),
+          entryDate: a.entryDate,
+          /** The order's PO as it is now; a deleted order's as it was written; null on a receipt. */
+          po: sql<string | null>`coalesce(${orders.poNumber}, nullif(${a.poNumber}, ''))`,
+          paymentId: a.paymentId,
+          advanceId: a.advanceId,
+          mode: a.mode,
+          reference: a.reference,
+          notes: a.notes,
+          recordedAt: a.createdAt,
+          recordedBy: sql<string>`coalesce(${users.name}, '')`,
+        })
+        .from(a)
+        .leftJoin(orders, eq(orders.id, a.orderId))
+        .leftJoin(users, eq(users.id, a.createdBy))
+        .where(eq(a.supplierId, id))
+        .orderBy(asc(a.entryDate), asc(a.createdAt), asc(a.id)),
+    ]);
     if (!supplier) throw notFound("Supplier");
-    const entries = await db
-      .select({
-        id: a.id,
-        kind: a.kind,
-        amount: a.amount,
-        currency: a.currency,
-        exchangeRate: a.exchangeRate,
-        amountInr: sql<number>`round(${a.amount} * ${a.exchangeRate}, 2)`.mapWith(Number),
-        entryDate: a.entryDate,
-        /** The order's PO as it is now; a deleted order's as it was written; null on a receipt. */
-        po: sql<string | null>`coalesce(${orders.poNumber}, nullif(${a.poNumber}, ''))`,
-        paymentId: a.paymentId,
-        advanceId: a.advanceId,
-        mode: a.mode,
-        reference: a.reference,
-        notes: a.notes,
-        recordedAt: a.createdAt,
-        recordedBy: sql<string>`coalesce(${users.name}, '')`,
-      })
-      .from(a)
-      .leftJoin(orders, eq(orders.id, a.orderId))
-      .leftJoin(users, eq(users.id, a.createdBy))
-      .where(eq(a.supplierId, id))
-      .orderBy(asc(a.entryDate), asc(a.createdAt), asc(a.id));
     res.json({ supplier, entries: entries.map((entry) => ({ ...entry, exclusionReason: EXCLUSION_REASONS.get(entry.id) ?? null })) });
   });
 

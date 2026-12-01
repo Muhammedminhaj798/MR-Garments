@@ -57,7 +57,7 @@ const ALL_ROWS = 100_000;
 /** The supplier's detail, or 404 for a malformed or unknown id. Nine queries, none per row. */
 export async function supplierPaymentDetail(db: Database, supplierId: string, q: DetailQuery) {
   if (!z.uuid().safeParse(supplierId).success) throw notFound("Supplier");
-  const [supplier] = await db
+  const supplierQuery = db
     .select({
       id: suppliers.id,
       code: suppliers.code,
@@ -81,7 +81,6 @@ export async function supplierPaymentDetail(db: Database, supplierId: string, q:
     })
     .from(suppliers)
     .where(eq(suppliers.id, supplierId));
-  if (!supplier) throw notFound("Supplier");
 
   const scope = orderFilter({ supplierId, from: q.from, to: q.to });
   const pages = { payments: q.paymentsPage ?? 1, orders: q.ordersPage ?? 1, lines: q.linesPage ?? 1 };
@@ -98,7 +97,9 @@ export async function supplierPaymentDetail(db: Database, supplierId: string, q:
     sql<number | null>`(select sum(${orderLines.quantity}) from ${orderLines} join ${items} on ${items.id} = ${orderLines.itemId}
       where ${orderLines.orderId} = ${orders.id} and (${items.countedIn} = 'Metres') = ${metres})`.mapWith(Number);
 
-  const [perOrder, [paymentCounts], [lineCounts], paymentList, orderRows, lineRows, ledger, entries] = await Promise.all([
+  // The supplier and every read together; an unknown supplier is 404 once they are in (they found nothing).
+  const [[supplier], perOrder, [paymentCounts], [lineCounts], paymentList, orderRows, lineRows, ledger, entries] = await Promise.all([
+    supplierQuery,
     // Per order: its value, stage and whether it is closed, grouped by order currency below. The join keeps the
     // closure fragment's columns qualified (closure.ts).
     db
@@ -169,6 +170,7 @@ export async function supplierPaymentDetail(db: Database, supplierId: string, q:
     loadLedger(db, { supplierIds: [supplierId] }),
     supplierStatement(db, supplierId),
   ]);
+  if (!supplier) throw notFound("Supplier");
 
   // Per currency of its orders in the period (and, without a period, of its accounts): the orders' value, settled and
   // outstanding (FIFO projection), and the account's credits, signed balance and payments' INR (whole, never dated).
