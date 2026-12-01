@@ -57,14 +57,18 @@ export function notificationsRoutes({ db }: RouteContext) {
       if (!at) throw badRequest();
       after = sql`(${notifications.createdAt}, ${notifications.id}) < (${at.at}::timestamptz, ${cursor}::uuid)`;
     }
-    const rows = await db
-      .select(shape)
-      .from(notifications)
-      .where(and(mine(me), after))
-      .orderBy(desc(notifications.createdAt), desc(notifications.id))
-      .limit(limit + 1);
+    // The page and the unread count together.
+    const [rows, unreadCount] = await Promise.all([
+      db
+        .select(shape)
+        .from(notifications)
+        .where(and(mine(me), after))
+        .orderBy(desc(notifications.createdAt), desc(notifications.id))
+        .limit(limit + 1),
+      unread(me),
+    ]);
     const items = rows.slice(0, limit).map(toNotification);
-    res.json({ items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null, unread: await unread(me) });
+    res.json({ items, nextCursor: rows.length > limit ? items[items.length - 1]!.id : null, unread: unreadCount });
   });
 
   // NTF-2. Served by the partial index on unread rows.

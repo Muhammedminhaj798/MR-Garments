@@ -45,23 +45,26 @@ export function teamsRoutes({ db }: RouteContext) {
   // Stock (6.3): the pieces given to each team on stocked receipts, at their order's landed cost per piece (an order
   // without one yet adds 0). Stock never goes down in this version.
   const load = async (id?: string) => {
-    const stock = await db
-      .select({
-        teamId: warehouseReceiptLines.teamId,
-        orderId: orderLines.orderId,
-        pieces: sql<number>`sum(${warehouseReceiptLines.quantity})`.mapWith(Number),
-      })
-      .from(warehouseReceiptLines)
-      .innerJoin(warehouseReceipts, and(eq(warehouseReceipts.id, warehouseReceiptLines.receiptId), eq(warehouseReceipts.status, "stocked")))
-      .innerJoin(orderLines, eq(orderLines.id, warehouseReceiptLines.orderLineId))
-      .where(id ? eq(warehouseReceiptLines.teamId, id) : undefined)
-      .groupBy(warehouseReceiptLines.teamId, orderLines.orderId);
+    // The stock and the teams together; then the stocked orders' landed costs.
+    const [stock, rows] = await Promise.all([
+      db
+        .select({
+          teamId: warehouseReceiptLines.teamId,
+          orderId: orderLines.orderId,
+          pieces: sql<number>`sum(${warehouseReceiptLines.quantity})`.mapWith(Number),
+        })
+        .from(warehouseReceiptLines)
+        .innerJoin(warehouseReceipts, and(eq(warehouseReceipts.id, warehouseReceiptLines.receiptId), eq(warehouseReceipts.status, "stocked")))
+        .innerJoin(orderLines, eq(orderLines.id, warehouseReceiptLines.orderLineId))
+        .where(id ? eq(warehouseReceiptLines.teamId, id) : undefined)
+        .groupBy(warehouseReceiptLines.teamId, orderLines.orderId),
+      db
+        .select({ id: teams.id, name: teams.name, status: teams.status })
+        .from(teams)
+        .where(id ? eq(teams.id, id) : undefined)
+        .orderBy(...creationOrder(teams)),
+    ]);
     const costs = await loadLandedCosts(db, [...new Set(stock.map((line) => line.orderId))]);
-    const rows = await db
-      .select({ id: teams.id, name: teams.name, status: teams.status })
-      .from(teams)
-      .where(id ? eq(teams.id, id) : undefined)
-      .orderBy(...creationOrder(teams));
     return rows.map(({ status, ...row }) => {
       const held = stock.filter((line) => line.teamId === row.id);
       const piecesInStock = held.reduce((sum, line) => sum + line.pieces, 0);
