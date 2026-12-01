@@ -1,4 +1,4 @@
-import { asc, eq, inArray } from "drizzle-orm";
+import { asc, eq, inArray, type SQLWrapper } from "drizzle-orm";
 import { z } from "zod";
 
 import type { CurrentUser } from "../../auth/current-user";
@@ -67,8 +67,8 @@ export async function lockContainerOrders(tx: Pick<Database, "select" | "selectD
   return ids;
 }
 
-/** A container's goods, PO then line position, with each line's supplier. */
-export async function goodsIn(db: Pick<Database, "select">, containerId: string) {
+/** A container's goods, PO then line position, with each line's supplier. `containerId` may be a subquery of one id. */
+export async function goodsIn(db: Pick<Database, "select">, containerId: string | SQLWrapper) {
   const rows = await db
     .select({
       orderLineId: containerLines.orderLineId,
@@ -85,7 +85,7 @@ export async function goodsIn(db: Pick<Database, "select">, containerId: string)
     .innerJoin(orders, eq(orders.id, orderLines.orderId))
     .innerJoin(items, eq(items.id, orderLines.itemId))
     .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
-    .where(eq(containerLines.containerId, containerId))
+    .where(typeof containerId === "string" ? eq(containerLines.containerId, containerId) : inArray(containerLines.containerId, containerId))
     .orderBy(asc(orders.poNumber), asc(orderLines.position));
   return rows;
 }
@@ -96,11 +96,14 @@ export const goodsView = (goods: Awaited<ReturnType<typeof goodsIn>>) => ({
   suppliers: [...new Set(goods.map((line) => line.supplier))],
 });
 
-/** Per container: its POs (in PO order) and its bundles; units in the order they first appear by PO, then line position. */
-export async function containerOrders(db: Pick<Database, "select">, containerIds: string[]) {
+/**
+ * Per container: its POs (in PO order) and its bundles; units in the order they first appear by PO, then line position.
+ * `containerIds` may be a subquery (a wider set only adds containers nobody looks up).
+ */
+export async function containerOrders(db: Pick<Database, "select">, containerIds: string[] | SQLWrapper) {
   /** `quantities`: the goods in the container, one total per unit (pieces and metres are never added together). */
   const byContainer = new Map<string, { orders: string[]; bundles: number; quantities: { unit: string; quantity: number }[] }>();
-  if (containerIds.length === 0) return byContainer;
+  if (Array.isArray(containerIds) && containerIds.length === 0) return byContainer;
   const rows = await db
     .select({ containerId: containerLines.containerId, po: orders.poNumber, bundles: containerLines.bundles, quantity: containerLines.quantity, unit: unitSymbol })
     .from(containerLines)

@@ -179,8 +179,10 @@ export async function loadLandedCosts(
   const ledgerOf = async () => {
     if (given) return given;
     if (!orderIds) return loadLedger(db);
-    const owners = await db.select({ id: orders.supplierId }).from(orders).where(inArray(orders.id, orderIds));
-    return loadLedger(db, { supplierIds: [...new Set(owners.map((row) => row.id))] });
+    const owners = db.select({ id: orders.supplierId }).from(orders).where(inArray(orders.id, orderIds));
+    // On the pool the owners are a subquery of the ledger's reads (no wait for them); a transaction keeps its own order.
+    if (!inTransaction) return loadLedger(db, { supplierIds: owners });
+    return loadLedger(db, { supplierIds: [...new Set((await owners).map((row) => row.id))] });
   };
 
   // Drizzle's queries start when awaited: together on a pool, one by one in a transaction.

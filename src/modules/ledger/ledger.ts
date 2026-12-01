@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, like, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, type SQL, sql, type SQLWrapper } from "drizzle-orm";
 import { alias, PgTransaction } from "drizzle-orm/pg-core";
 
 import { compareCurrencies } from "../../currencies";
@@ -694,12 +694,13 @@ export async function inSequence<T extends readonly unknown[]>(list: T) {
 
 /**
  * Loads the journal and the live orders (of the suppliers given, or all) and projects every account. One query each for
- * entries, orders and holds. ponytail: in memory per supplier (a few hundred rows); a SQL window query when orders reach
- * the thousands.
+ * entries, orders and holds. `supplierIds` may be a subquery of supplier ids, so a caller needn't wait for them first:
+ * each account's projection reads only its own rows, so a wider scope never changes an account. ponytail: in memory per
+ * supplier (a few hundred rows); a SQL window query when orders reach the thousands.
  */
-export async function loadLedger(db: Reader, scope: { supplierIds?: string[] } = {}): Promise<Ledger> {
+export async function loadLedger(db: Reader, scope: { supplierIds?: string[] | SQLWrapper } = {}): Promise<Ledger> {
   const ids = scope.supplierIds;
-  if (ids && ids.length === 0) return emptyLedger();
+  if (Array.isArray(ids) && ids.length === 0) return emptyLedger();
   const ofSuppliers = (column: typeof e.supplierId | typeof orders.supplierId | typeof holds.supplierId): SQL | undefined => (ids ? inArray(column, ids) : undefined);
   // Drizzle's queries start when awaited. Inside a transaction (LED-3, PAY-2/4, the final landed-cost guard) they run one
   // after another, in this order: a transaction is one connection (pg queues concurrent queries on it with a deprecation
