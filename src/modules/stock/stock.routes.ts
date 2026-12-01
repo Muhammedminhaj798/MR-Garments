@@ -199,6 +199,13 @@ const loadedFrom = <L extends { quantity: number | null; received: number; loade
 
 // Aliases render as their bare name inside sql``, so their FROM clauses name the table first.
 const earlier = alias(receipts, "earlier");
+/** Per order line, everything loaded into any container (loadedOf's sums, grouped once for a whole list). */
+const loadedByLine = (db: Pick<Database, "select">) =>
+  db
+    .select({ orderLineId: containerLines.orderLineId, loaded: sql<string>`sum(${containerLines.quantity})`.as("loaded") })
+    .from(containerLines)
+    .groupBy(containerLines.orderLineId)
+    .as("loaded_by_line");
 const mainLine = and(eq(orderLines.orderId, orders.id), eq(orderLines.position, 0));
 
 export function stockRoutes({ db }: RouteContext) {
@@ -239,6 +246,7 @@ export function stockRoutes({ db }: RouteContext) {
       .leftJoin(users, eq(users.id, receipts.receivedBy))
       .orderBy(desc(receipts.receivedOn), desc(receipts.createdAt));
     // Every receipt's lines, and the containers holding goods only that receipt covers: what REC-4 names when it refuses.
+    const loadedLines = loadedByLine(db);
     const linesQuery = db
       .select({
         receiptId: receiptLines.receiptId,
@@ -248,11 +256,12 @@ export function stockRoutes({ db }: RouteContext) {
         unit: unitSymbol,
         ordered: orderLines.quantity,
         received: receivedOf(),
-        loaded: loadedOf(),
+        loaded: sql<number>`coalesce(${loadedLines.loaded}, 0)`.mapWith(Number),
       })
       .from(receiptLines)
       .innerJoin(orderLines, eq(orderLines.id, receiptLines.orderLineId))
       .innerJoin(items, eq(items.id, orderLines.itemId))
+      .leftJoin(loadedLines, eq(loadedLines.orderLineId, orderLines.id))
       .orderBy(asc(orderLines.position));
     const heldQuery = db
       .selectDistinct({ orderLineId: containerLines.orderLineId, number: containers.number })
@@ -317,9 +326,10 @@ export function stockRoutes({ db }: RouteContext) {
       .innerJoin(items, eq(items.id, orderLines.itemId))
       .where(inArray(orders.stage, [1, 2]))
       .orderBy(desc(orders.orderDate), desc(orders.createdAt), asc(orderLines.position));
-    const [offices, rows] = await Promise.all([officesQuery, rowsQuery]);
-    // What the supplier is still owed for the order: the ledger's FIFO projection (null while held or not posted).
-    const ledger = money ? await loadLedger(db, { supplierIds: [...new Set(rows.map((row) => row.supplierId))] }) : null;
+    // What the supplier is still owed for the order: the ledger's FIFO projection (null while held or not posted), of the
+    // suppliers with an order at stage 1-2, read beside the list.
+    const owners = db.select({ id: orders.supplierId }).from(orders).where(inArray(orders.stage, [1, 2]));
+    const [offices, rows, ledger] = await Promise.all([officesQuery, rowsQuery, money ? loadLedger(db, { supplierIds: owners }) : null]);
     const byOrder = new Map<string, { orderId: string; po: string; supplier: string; supplierId: string; currency: Currency; orderValueCny: number | null; outstandingCny: number | null; lines: object[] }>();
     for (const { orderLineId, item, unit, ordered, receivedEarlier, unitPriceCny, ...order } of rows) {
       if (!byOrder.has(order.orderId)) byOrder.set(order.orderId, { ...order, outstandingCny: ledger?.order(order.orderId)?.outstandingCny ?? null, lines: [] });
@@ -437,51 +447,54 @@ export function stockRoutes({ db }: RouteContext) {
 
   // CON-1. Newest first; `part` when any line of that order is not fully (its ordered quantity) in this container.
   router.get("/containers", requirePermission("containers", "View"), async (_req, res) => {
-    const rows = await db
-      .select({
-        id: containers.id,
-        number: containers.number,
-        agent: { id: shippingAgents.id, name: shippingAgents.name },
-        terms: containers.terms,
-        loadedOn: containers.loadedOn,
-        sailedOn: containers.sailedOn,
-        eta: containers.eta,
-        etaEstimated: containers.etaEstimated,
-        status: containers.status,
-        // For the report download (docs/report-downloads.md).
-        portOfLoading: containers.portOfLoading,
-        portOfArrival: containers.portOfArrival,
-      })
-      .from(containers)
-      .innerJoin(shippingAgents, eq(shippingAgents.id, containers.shippingAgentId))
-      .orderBy(desc(containers.createdAt));
-    if (rows.length === 0) return void res.json([]);
-    // ponytail: every line of every listed container in memory; page the list when containers number in the thousands.
-    const loaded = await db
-      .select({
-        containerId: containerLines.containerId,
-        orderLineId: containerLines.orderLineId,
-        bundles: containerLines.bundles,
-        quantity: containerLines.quantity,
-        orderId: orderLines.orderId,
-        po: orders.poNumber,
-        supplier: suppliers.name,
-      })
-      .from(containerLines)
-      .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
-      .innerJoin(orders, eq(orders.id, orderLines.orderId))
-      .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
-      .where(
-        inArray(
-          containerLines.containerId,
-          rows.map((row) => row.id),
+    // The list, every container line and every line of the orders loaded anywhere, together (every container is listed).
+    const loadedLine = alias(orderLines, "loaded_line");
+    const [rows, loaded, lines] = await Promise.all([
+      db
+        .select({
+          id: containers.id,
+          number: containers.number,
+          agent: { id: shippingAgents.id, name: shippingAgents.name },
+          terms: containers.terms,
+          loadedOn: containers.loadedOn,
+          sailedOn: containers.sailedOn,
+          eta: containers.eta,
+          etaEstimated: containers.etaEstimated,
+          status: containers.status,
+          // For the report download (docs/report-downloads.md).
+          portOfLoading: containers.portOfLoading,
+          portOfArrival: containers.portOfArrival,
+        })
+        .from(containers)
+        .innerJoin(shippingAgents, eq(shippingAgents.id, containers.shippingAgentId))
+        .orderBy(desc(containers.createdAt)),
+      // ponytail: every line of every listed container in memory; page the list when containers number in the thousands.
+      db
+        .select({
+          containerId: containerLines.containerId,
+          orderLineId: containerLines.orderLineId,
+          bundles: containerLines.bundles,
+          quantity: containerLines.quantity,
+          orderId: orderLines.orderId,
+          po: orders.poNumber,
+          supplier: suppliers.name,
+        })
+        .from(containerLines)
+        .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+        .innerJoin(orders, eq(orders.id, orderLines.orderId))
+        .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
+        .where(inArray(containerLines.containerId, db.select({ id: containers.id }).from(containers)))
+        .orderBy(asc(orders.poNumber)),
+      db
+        .select({ id: orderLines.id, orderId: orderLines.orderId, quantity: orderLines.quantity })
+        .from(orderLines)
+        .where(
+          inArray(
+            orderLines.orderId,
+            db.select({ id: loadedLine.orderId }).from(containerLines).innerJoin(loadedLine, eq(loadedLine.id, containerLines.orderLineId)),
+          ),
         ),
-      )
-      .orderBy(asc(orders.poNumber));
-    const orderIds = [...new Set(loaded.map((line) => line.orderId))];
-    const lines = orderIds.length
-      ? await db.select({ id: orderLines.id, orderId: orderLines.orderId, quantity: orderLines.quantity }).from(orderLines).where(inArray(orderLines.orderId, orderIds))
-      : [];
+    ]);
     res.json(
       rows.map((row) => {
         const mine = loaded.filter((line) => line.containerId === row.id);
@@ -502,30 +515,32 @@ export function stockRoutes({ db }: RouteContext) {
 
   // CON-2. Lines of orders at stage 2-3 with something received and not yet loaded.
   router.get("/containers/options", requirePermission("containers", "Enter"), async (_req, res) => {
-    const agents = await db
-      .select({ id: shippingAgents.id, name: shippingAgents.name })
-      .from(shippingAgents)
-      .where(eq(shippingAgents.status, "Active"))
-      .orderBy(asc(shippingAgents.createdAt), asc(shippingAgents.name));
     const received = receivedOf();
     const loaded = loadedOf();
-    const lines = await db
-      .select({
-        orderLineId: orderLines.id,
-        orderId: orders.id,
-        po: orders.poNumber,
-        /** The order's container terms (0015): the container loading it takes them; null until set. */
-        terms: orders.terms,
-        item: items.name,
-        unit: unitSymbol,
-        received,
-        loaded,
-      })
-      .from(orderLines)
-      .innerJoin(orders, eq(orders.id, orderLines.orderId))
-      .innerJoin(items, eq(items.id, orderLines.itemId))
-      .where(and(inArray(orders.stage, [2, 3]), sql`${received} > ${loaded}`))
-      .orderBy(desc(orders.orderDate), desc(orders.createdAt), asc(orderLines.position));
+    const [agents, lines] = await Promise.all([
+      db
+        .select({ id: shippingAgents.id, name: shippingAgents.name })
+        .from(shippingAgents)
+        .where(eq(shippingAgents.status, "Active"))
+        .orderBy(asc(shippingAgents.createdAt), asc(shippingAgents.name)),
+      db
+        .select({
+          orderLineId: orderLines.id,
+          orderId: orders.id,
+          po: orders.poNumber,
+          /** The order's container terms (0015): the container loading it takes them; null until set. */
+          terms: orders.terms,
+          item: items.name,
+          unit: unitSymbol,
+          received,
+          loaded,
+        })
+        .from(orderLines)
+        .innerJoin(orders, eq(orders.id, orderLines.orderId))
+        .innerJoin(items, eq(items.id, orderLines.itemId))
+        .where(and(inArray(orders.stage, [2, 3]), sql`${received} > ${loaded}`))
+        .orderBy(desc(orders.orderDate), desc(orders.createdAt), asc(orderLines.position)),
+    ]);
     res.json({ agents, lines });
   });
 

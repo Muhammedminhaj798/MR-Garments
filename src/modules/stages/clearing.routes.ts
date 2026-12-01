@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, exists, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, or, sql } from "drizzle-orm";
 import { Router } from "express";
 import { z } from "zod";
 
@@ -135,11 +135,9 @@ export function clearingRoutes({ db }: RouteContext) {
       .leftJoin(warehouseReceipts, eq(warehouseReceipts.transportId, transports.id))
       .where(eq(containers.status, "arrived"))
       .orderBy(desc(sql`coalesce(${clearings.arrivedOn}, ${containers.eta})`), desc(containers.createdAt));
-    const [rows, agents] = await Promise.all([rowsQuery, agentsQuery]);
-    const byContainer = await containerOrders(
-      db,
-      rows.map((row) => row.containerId),
-    );
+    // Each listed (arrived) container's POs, read beside the rows.
+    const arrived = db.select({ id: containers.id }).from(containers).where(eq(containers.status, "arrived"));
+    const [rows, agents, byContainer] = await Promise.all([rowsQuery, agentsQuery, containerOrders(db, arrived)]);
     const list = rows.map(({ agentId, agentName, status, clearingCostInr, tripLr, tripStatus, warehouseReceipt, ...row }) => ({
       ...row,
       agent: agentId ? { id: agentId, name: agentName! } : null,
@@ -170,8 +168,9 @@ export function clearingRoutes({ db }: RouteContext) {
   router.get("/clearings/:containerId", requirePermission("clearing", "View"), async (req, res) => {
     const id = String(req.params.containerId);
     if (!isUuid(id)) throw notFound("Container");
-    const container = (
-      await db
+    // Everything together, the saved agent by subquery; an unknown container is 404 once the reads are in.
+    const [[container], [clearing = null], goods, agents] = await Promise.all([
+      db
         .select({
           id: containers.id,
           number: containers.number,
@@ -181,38 +180,38 @@ export function clearingRoutes({ db }: RouteContext) {
           eta: containers.eta,
         })
         .from(containers)
-        .where(eq(containers.id, id))
-    )[0];
-    if (!container) throw notFound("Container");
-    const clearing =
-      (
-        await db
-          .select({
-            id: clearings.id,
-            clearingAgentId: clearings.clearingAgentId,
-            arrivedOn: clearings.arrivedOn,
-            handedOn: clearings.handedOn,
-            billOfEntry: clearings.billOfEntry,
-            dutyPaidOn: clearings.dutyPaidOn,
-            clearedOn: clearings.clearedOn,
-            goodsValueInr: clearings.goodsValueInr,
-            customsDutyInr: clearings.customsDutyInr,
-            otherDutiesInr: clearings.otherDutiesInr,
-            agentChargesInr: clearings.agentChargesInr,
-            portChargesInr: clearings.portChargesInr,
-            status: clearings.status,
-          })
-          .from(clearings)
-          .where(eq(clearings.containerId, id))
-      )[0] ?? null;
-    const [goods, agents] = await Promise.all([
+        .where(eq(containers.id, id)),
+      db
+        .select({
+          id: clearings.id,
+          clearingAgentId: clearings.clearingAgentId,
+          arrivedOn: clearings.arrivedOn,
+          handedOn: clearings.handedOn,
+          billOfEntry: clearings.billOfEntry,
+          dutyPaidOn: clearings.dutyPaidOn,
+          clearedOn: clearings.clearedOn,
+          goodsValueInr: clearings.goodsValueInr,
+          customsDutyInr: clearings.customsDutyInr,
+          otherDutiesInr: clearings.otherDutiesInr,
+          agentChargesInr: clearings.agentChargesInr,
+          portChargesInr: clearings.portChargesInr,
+          status: clearings.status,
+        })
+        .from(clearings)
+        .where(eq(clearings.containerId, id)),
       goodsIn(db, id),
       db
         .select({ id: clearingAgents.id, name: clearingAgents.name, contactPerson: clearingAgents.contactPerson, phone: clearingAgents.phone })
         .from(clearingAgents)
-        .where(or(eq(clearingAgents.status, "Active"), clearing ? eq(clearingAgents.id, clearing.clearingAgentId) : undefined))
+        .where(
+          or(
+            eq(clearingAgents.status, "Active"),
+            inArray(clearingAgents.id, db.select({ id: clearings.clearingAgentId }).from(clearings).where(eq(clearings.containerId, id))),
+          ),
+        )
         .orderBy(asc(clearingAgents.createdAt), asc(clearingAgents.name)),
     ]);
+    if (!container) throw notFound("Container");
     res.json({ container, clearing, ...goodsView(goods), agents });
   });
 

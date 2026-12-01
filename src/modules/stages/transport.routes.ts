@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, exists, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import { Router } from "express";
 import { z } from "zod";
 
@@ -104,7 +104,17 @@ export function transportRoutes({ db }: RouteContext) {
   // TRN-1. Trips, newest loading first; containers cleared without a trip, oldest clearing first; KPIs over the last
   // 30 days of unloading, today in India.
   router.get("/transports", requirePermission("transport", "View"), async (_req, res) => {
-    const [trips, ready, companies] = await Promise.all([
+    // The POs of every container with a trip or a cleared clearing (the trips' and the ready rows'), read beside them.
+    const listed = db
+      .select({ id: containers.id })
+      .from(containers)
+      .where(
+        or(
+          inArray(containers.id, db.select({ id: transports.containerId }).from(transports)),
+          inArray(containers.id, db.select({ id: clearings.containerId }).from(clearings).where(eq(clearings.status, "cleared"))),
+        ),
+      );
+    const [trips, ready, companies, byContainer] = await Promise.all([
       db
         .select({
           id: transports.id,
@@ -153,8 +163,8 @@ export function transportRoutes({ db }: RouteContext) {
           ),
         )
         .orderBy(asc(transportCompanies.createdAt), asc(transportCompanies.name)),
+      containerOrders(db, listed),
     ]);
-    const byContainer = await containerOrders(db, [...trips, ...ready].map((row) => row.containerId));
     const since = addDays(todayInIndia(), -29);
     const delivered = trips.filter((trip) => trip.status === "unloaded" && trip.unloadedOn! >= since);
     res.json({
@@ -180,11 +190,12 @@ export function transportRoutes({ db }: RouteContext) {
   router.get("/transports/:containerId", requirePermission("transport", "View"), async (req, res) => {
     const id = String(req.params.containerId);
     if (!isUuid(id)) throw notFound("Container");
-    const container = (
-      await db.select({ id: containers.id, number: containers.number, status: containers.status, terms: containers.terms }).from(containers).where(eq(containers.id, id))
-    )[0];
-    if (!container) throw notFound("Container");
-    const [clearing, trip] = await Promise.all([
+    // Everything together, the saved trip's company and warehouse by subquery; an unknown container is 404 once the
+    // reads are in.
+    const ofTrip = (column: typeof transports.transportCompanyId | typeof transports.destinationId) =>
+      db.select({ id: column }).from(transports).where(eq(transports.containerId, id));
+    const [[container], clearing, trip, goods, companies, warehouses] = await Promise.all([
+      db.select({ id: containers.id, number: containers.number, status: containers.status, terms: containers.terms }).from(containers).where(eq(containers.id, id)),
       db
         .select({ status: clearings.status, clearedOn: clearings.clearedOn, agentId: clearingAgents.id, agentName: clearingAgents.name })
         .from(clearings)
@@ -213,26 +224,20 @@ export function transportRoutes({ db }: RouteContext) {
         })
         .from(transports)
         .where(eq(transports.containerId, id)),
-    ]);
-    const saved = trip[0] ?? null;
-    const [goods, companies, warehouses] = await Promise.all([
       goodsIn(db, id),
       db
         .select({ id: transportCompanies.id, name: transportCompanies.name })
         .from(transportCompanies)
-        .where(or(eq(transportCompanies.status, "Active"), saved ? eq(transportCompanies.id, saved.transportCompanyId) : undefined))
+        .where(or(eq(transportCompanies.status, "Active"), inArray(transportCompanies.id, ofTrip(transports.transportCompanyId))))
         .orderBy(asc(transportCompanies.createdAt), asc(transportCompanies.name)),
       db
         .select({ id: locations.id, name: locations.name })
         .from(locations)
-        .where(
-          or(
-            and(eq(locations.type, "Warehouse"), eq(locations.status, "Active")),
-            saved ? eq(locations.id, saved.destinationId) : undefined,
-          ),
-        )
+        .where(or(and(eq(locations.type, "Warehouse"), eq(locations.status, "Active")), inArray(locations.id, ofTrip(transports.destinationId))))
         .orderBy(asc(locations.createdAt), asc(locations.name)),
     ]);
+    if (!container) throw notFound("Container");
+    const saved = trip[0] ?? null;
     const cleared = clearing[0];
     res.json({
       container,

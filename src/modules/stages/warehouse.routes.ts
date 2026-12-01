@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { Router } from "express";
 import { z } from "zod";
@@ -101,12 +101,12 @@ const mainItem = alias(items, "main_item");
 /** A draft receipt's warehouse, next to the trip's destination. */
 const draftLocation = alias(locations, "draft_location");
 
-/** Active teams, plus `extra` (teams already on a saved receipt), in creation order. */
-const teamOptions = (db: RouteContext["db"], extra: string[] = []) =>
+/** Active teams, plus `extra` (teams already on a saved receipt: ids or a subquery of them), in creation order. */
+const teamOptions = (db: RouteContext["db"], extra: string[] | SQLWrapper = []) =>
   db
     .select({ id: teams.id, name: teams.name })
     .from(teams)
-    .where(or(eq(teams.status, "Active"), extra.length ? inArray(teams.id, extra) : undefined))
+    .where(or(eq(teams.status, "Active"), !Array.isArray(extra) || extra.length ? inArray(teams.id, extra) : undefined))
     .orderBy(asc(teams.createdAt), asc(teams.name));
 
 /**
@@ -154,7 +154,9 @@ export function warehouseRoutes({ db }: RouteContext) {
   // WH-1. One row per order per stocked receipt (newest first), with its pieces per team; trips unloaded and not yet
   // stocked, oldest first.
   router.get("/warehouse-receipts", requirePermission("warehouse", "View"), async (req, res) => {
-    const [lines, ready, teamList, warehouses] = await Promise.all([
+    // The POs of every unloaded trip's container (the ready rows'), read beside the lists.
+    const unloaded = db.select({ id: transports.containerId }).from(transports).where(eq(transports.status, "unloaded"));
+    const [lines, ready, teamList, warehouses, byContainer] = await Promise.all([
       db
         .select({
           receiptId: warehouseReceipts.id,
@@ -228,15 +230,12 @@ export function warehouseRoutes({ db }: RouteContext) {
           ),
         )
         .orderBy(asc(locations.createdAt), asc(locations.name)),
+      containerOrders(db, unloaded),
     ]);
 
     const draftIds = ready.flatMap((trip) => (trip.draftId ? [trip.draftId] : []));
-    const [costs, byContainer, draftLines] = await Promise.all([
+    const [costs, draftLines] = await Promise.all([
       canSeeCost(req.user!) ? loadLandedCosts(db, [...new Set(lines.map((line) => line.orderId))]) : null,
-      containerOrders(
-        db,
-        ready.map((trip) => trip.containerId),
-      ),
       draftIds.length
         ? db
             .select({ receiptId: warehouseReceiptLines.receiptId, teamId: warehouseReceiptLines.teamId, quantity: warehouseReceiptLines.quantity })
@@ -287,8 +286,19 @@ export function warehouseRoutes({ db }: RouteContext) {
   router.get("/warehouse-receipts/:transportId", requirePermission("warehouse", "View"), async (req, res) => {
     const id = String(req.params.transportId);
     if (!isUuid(id)) throw notFound("Trip");
-    // The trip and its saved receipt (one per trip) together; then its lines, the goods and their suppliers together.
-    const [[found], [saved]] = await Promise.all([
+    // The trip, its saved receipt (one per trip), the goods, the ledger of their suppliers and the options together (by
+    // subqueries of the trip); then the receipt's lines and the figures that need the goods' orders. An unknown trip is
+    // 404 once the first reads are in.
+    const sees = canSeeCost(req.user!);
+    const container = db.select({ id: transports.containerId }).from(transports).where(eq(transports.id, id));
+    const savedReceipt = db.select({ id: warehouseReceipts.id }).from(warehouseReceipts).where(eq(warehouseReceipts.transportId, id));
+    const carriedLine = alias(orderLines, "carried_line");
+    const carried = db
+      .select({ id: carriedLine.orderId })
+      .from(containerLines)
+      .innerJoin(carriedLine, eq(carriedLine.id, containerLines.orderLineId))
+      .where(inArray(containerLines.containerId, container));
+    const [[found], [saved], goods, ledger, teamList, warehouses, ordered] = await Promise.all([
       db
         .select({
           id: transports.id,
@@ -318,47 +328,42 @@ export function warehouseRoutes({ db }: RouteContext) {
         })
         .from(warehouseReceipts)
         .where(eq(warehouseReceipts.transportId, id)),
+      goodsIn(db, container),
+      // The ledger of the trip's suppliers, once: the goods cost and the previous outstanding both read it.
+      sees ? loadLedger(db, { supplierIds: db.select({ id: orders.supplierId }).from(orders).where(inArray(orders.id, carried)) }) : null,
+      teamOptions(
+        db,
+        db.select({ id: warehouseReceiptLines.teamId }).from(warehouseReceiptLines).where(inArray(warehouseReceiptLines.receiptId, savedReceipt)),
+      ),
+      db
+        .select({ id: locations.id, name: locations.name })
+        .from(locations)
+        .where(
+          or(
+            and(eq(locations.type, "Warehouse"), eq(locations.status, "Active")),
+            inArray(locations.id, db.select({ id: warehouseReceipts.locationId }).from(warehouseReceipts).where(eq(warehouseReceipts.transportId, id))),
+          ),
+        )
+        .orderBy(asc(locations.createdAt), asc(locations.name)),
+      db
+        .select({ pieces: sql<number>`coalesce(sum(${orderLines.quantity}), 0)`.mapWith(Number) })
+        .from(orderLines)
+        .where(inArray(orderLines.orderId, carried)),
     ]);
     if (!found) throw notFound("Trip");
     // The trip's date (loaded on the truck) is the cutoff of the previous outstanding; the response's trip leaves it out.
     const { loadedOn: tripDate, ...trip } = found;
-    // The suppliers of the orders whose goods the container carries (the orders goodsIn lists), for the ledger below.
-    const [savedLines, goods, owners] = await Promise.all([
+    const orderIds = [...new Set(goods.map((line) => line.orderId))];
+    // Supplier money: only for users who see the cost and payments (Management today).
+    const seesOwed = sees && atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "View");
+    const [savedLines, costs, owed] = await Promise.all([
       saved
         ? db
             .select({ orderLineId: warehouseReceiptLines.orderLineId, teamId: warehouseReceiptLines.teamId, quantity: warehouseReceiptLines.quantity })
             .from(warehouseReceiptLines)
             .where(eq(warehouseReceiptLines.receiptId, saved.id))
         : [],
-      goodsIn(db, trip.containerId),
-      canSeeCost(req.user!)
-        ? db
-            .selectDistinct({ id: orders.supplierId })
-            .from(containerLines)
-            .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
-            .innerJoin(orders, eq(orders.id, orderLines.orderId))
-            .where(eq(containerLines.containerId, trip.containerId))
-        : [],
-    ]);
-    const orderIds = [...new Set(goods.map((line) => line.orderId))];
-    // Supplier money: only for users who see the cost and payments (Management today).
-    const seesOwed = canSeeCost(req.user!) && atLeast(effectiveAccess(req.user!.role, req.user!.stages, "payments"), "View");
-    // The ledger of the trip's suppliers, once: the goods cost and the previous outstanding both read it.
-    const ledger = canSeeCost(req.user!) ? await loadLedger(db, { supplierIds: [...new Set(owners.map((row) => row.id))] }) : null;
-    const [teamList, warehouses, costs, ordered, owed] = await Promise.all([
-      teamOptions(db, [...new Set(savedLines.map((line) => line.teamId))]),
-      db
-        .select({ id: locations.id, name: locations.name })
-        .from(locations)
-        .where(or(and(eq(locations.type, "Warehouse"), eq(locations.status, "Active")), saved ? eq(locations.id, saved.locationId) : undefined))
-        .orderBy(asc(locations.createdAt), asc(locations.name)),
       ledger ? loadLandedCosts(db, orderIds, ledger) : null,
-      orderIds.length
-        ? db
-            .select({ pieces: sql<number>`coalesce(sum(${orderLines.quantity}), 0)`.mapWith(Number) })
-            .from(orderLines)
-            .where(inArray(orderLines.orderId, orderIds))
-        : [{ pieces: 0 }],
       seesOwed ? previousOutstanding(db, orderIds, tripDate, ledger!) : null,
     ]);
 

@@ -1,4 +1,5 @@
 import { asc, count, eq, inArray } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { Router } from "express";
 import { z } from "zod";
 
@@ -49,8 +50,10 @@ export function containerDetailRoutes({ db }: RouteContext) {
   router.get("/containers/:id", requirePermission("containers", "View"), async (req, res) => {
     const id = String(req.params.id);
     if (!isUuid(id)) throw notFound("Container");
-    const row = (
-      await db
+    // The container, its lines and every line of the orders it carries, together; an unknown id is 404 once they are in.
+    const carriedLine = alias(orderLines, "carried_line");
+    const [[row], lines, ordered] = await Promise.all([
+      db
         .select({
           id: containers.id,
           number: containers.number,
@@ -66,29 +69,39 @@ export function containerDetailRoutes({ db }: RouteContext) {
         })
         .from(containers)
         .innerJoin(shippingAgents, eq(shippingAgents.id, containers.shippingAgentId))
-        .where(eq(containers.id, id))
-    )[0];
+        .where(eq(containers.id, id)),
+      db
+        .select({
+          orderLineId: containerLines.orderLineId,
+          orderId: orderLines.orderId,
+          po: orders.poNumber,
+          item: items.name,
+          unit: unitSymbol,
+          bundles: containerLines.bundles,
+          quantity: containerLines.quantity,
+        })
+        .from(containerLines)
+        .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+        .innerJoin(orders, eq(orders.id, orderLines.orderId))
+        .innerJoin(items, eq(items.id, orderLines.itemId))
+        .where(eq(containerLines.containerId, id))
+        .orderBy(asc(orders.poNumber), asc(items.name)),
+      db
+        .select({ id: orderLines.id, orderId: orderLines.orderId, quantity: orderLines.quantity })
+        .from(orderLines)
+        .where(
+          inArray(
+            orderLines.orderId,
+            db
+              .select({ id: carriedLine.orderId })
+              .from(containerLines)
+              .innerJoin(carriedLine, eq(carriedLine.id, containerLines.orderLineId))
+              .where(eq(containerLines.containerId, id)),
+          ),
+        ),
+    ]);
     if (!row) throw notFound("Container");
-    const lines = await db
-      .select({
-        orderLineId: containerLines.orderLineId,
-        orderId: orderLines.orderId,
-        po: orders.poNumber,
-        item: items.name,
-        unit: unitSymbol,
-        bundles: containerLines.bundles,
-        quantity: containerLines.quantity,
-      })
-      .from(containerLines)
-      .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
-      .innerJoin(orders, eq(orders.id, orderLines.orderId))
-      .innerJoin(items, eq(items.id, orderLines.itemId))
-      .where(eq(containerLines.containerId, id))
-      .orderBy(asc(orders.poNumber), asc(items.name));
     const pos = new Map(lines.map((line) => [line.orderId, line.po]));
-    const ordered = pos.size
-      ? await db.select({ id: orderLines.id, orderId: orderLines.orderId, quantity: orderLines.quantity }).from(orderLines).where(inArray(orderLines.orderId, [...pos.keys()]))
-      : [];
     const inThis = new Map(lines.map((line) => [line.orderLineId, line.quantity]));
     res.json({
       ...row,
