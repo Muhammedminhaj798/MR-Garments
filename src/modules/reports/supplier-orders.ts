@@ -7,7 +7,7 @@ import { dollarCost, dollarCostTotal, round2 } from "../orders/money";
 import { unitSymbol } from "../orders/orders.routes";
 import type { z } from "zod";
 
-import { buildOrderReports, currencyTotals, type orderReportsQuery } from "./order-reports";
+import { buildOrderReports, currencyTotals, type orderReportsQuery, reportOrderIds } from "./order-reports";
 
 // RPT-S1 GET /reports/supplier-orders (owner request of 2026-11-24, docs/order-report.md "Supplier order details"):
 // RPT-O2's orders, filters and figures (the same rows: value = received quantity × rate, the ledger's FIFO settled and
@@ -15,45 +15,44 @@ import { buildOrderReports, currencyTotals, type orderReportsQuery } from "./ord
 // its landed-cost parts. A supplier with no matching order is not listed (an order report, as RPT-O2).
 
 export async function supplierOrders(db: Database, q: z.infer<typeof orderReportsQuery>) {
-  const { report, costs } = await buildOrderReports(db, q);
-  const ids = report.rows.map((row) => row.id);
-  const [lines, carried] = ids.length
-    ? await Promise.all([
-        db
-          .select({
-            orderId: orderLines.orderId,
-            item: items.name,
-            unit: unitSymbol,
-            ordered: orderLines.quantity,
-            received: receivedOfLine,
-            rate: orderLines.rateCny,
-            poValueCny: linePoValue,
-            orderValueCny: lineValue,
-          })
-          .from(orderLines)
-          .innerJoin(items, eq(items.id, orderLines.itemId))
-          .where(inArray(orderLines.orderId, ids))
-          .orderBy(asc(orderLines.orderId), asc(orderLines.position)),
-        // Each container carrying some of the order: its state and dates, and how much of the order it holds.
-        db
-          .select({
-            orderId: orderLines.orderId,
-            number: containers.number,
-            status: containers.status,
-            terms: containers.terms,
-            loadedOn: containers.loadedOn,
-            sailedOn: containers.sailedOn,
-            eta: containers.eta,
-            quantity: sql<number>`sum(${containerLines.quantity})`.mapWith(Number),
-          })
-          .from(containerLines)
-          .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
-          .innerJoin(containers, eq(containers.id, containerLines.containerId))
-          .where(inArray(orderLines.orderId, ids))
-          .groupBy(orderLines.orderId, containers.id)
-          .orderBy(asc(containers.loadedOn), asc(containers.number)),
-      ])
-    : [[], []];
+  // The lines and containers of every order the filters may keep load beside the report (looked up per kept row).
+  const listed = reportOrderIds(db, q);
+  const [{ report, costs }, lines, carried] = await Promise.all([
+    buildOrderReports(db, q),
+    db
+      .select({
+        orderId: orderLines.orderId,
+        item: items.name,
+        unit: unitSymbol,
+        ordered: orderLines.quantity,
+        received: receivedOfLine,
+        rate: orderLines.rateCny,
+        poValueCny: linePoValue,
+        orderValueCny: lineValue,
+      })
+      .from(orderLines)
+      .innerJoin(items, eq(items.id, orderLines.itemId))
+      .where(inArray(orderLines.orderId, listed))
+      .orderBy(asc(orderLines.orderId), asc(orderLines.position)),
+    // Each container carrying some of the order: its state and dates, and how much of the order it holds.
+    db
+      .select({
+        orderId: orderLines.orderId,
+        number: containers.number,
+        status: containers.status,
+        terms: containers.terms,
+        loadedOn: containers.loadedOn,
+        sailedOn: containers.sailedOn,
+        eta: containers.eta,
+        quantity: sql<number>`sum(${containerLines.quantity})`.mapWith(Number),
+      })
+      .from(containerLines)
+      .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
+      .innerJoin(containers, eq(containers.id, containerLines.containerId))
+      .where(inArray(orderLines.orderId, listed))
+      .groupBy(orderLines.orderId, containers.id)
+      .orderBy(asc(containers.loadedOn), asc(containers.number)),
+  ]);
 
   const rows = report.rows.map((row) => {
     const cost = costs.get(row.id)!;

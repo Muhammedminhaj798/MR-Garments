@@ -20,61 +20,52 @@ export async function landedCostList(db: Database, { supplierId, teamId }: { sup
     join ${warehouseReceipts} on ${stocked}
     join ${orderLines} on ${orderLines.id} = ${warehouseReceiptLines.orderLineId}
     where ${orderLines.orderId} = ${orders.id} and ${warehouseReceiptLines.teamId} = ${teamId} and ${warehouseReceiptLines.quantity} > 0)`;
-  const rows = await db
-    .select({
-      orderId: orders.id,
-      po: orders.poNumber,
-      supplier: { id: suppliers.id, name: suppliers.name },
-      // The currency of `goodsPayments[].amountCny`; every other figure here is INR.
-      currency: orders.currency,
-      item: items.name,
-      unit: unitSymbol,
-      quantity: main.quantity,
-      // The PO in its own currency and the rate saved on the order (0012; null for older orders), for the report
-      // download (docs/report-downloads.md). The landed cost's goods stay the credits at their own rates.
-      orderDate: orders.orderDate,
-      // Received quantity x rate; poValueCny the ordered quantity x rate, for reference.
-      orderValueCny: orderMoney.orderValueCny,
-      poValueCny: orderMoney.poValueCny,
-      exchangeRate: orders.exchangeRate,
-    })
-    .from(orders)
-    .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
-    .innerJoin(main, and(eq(main.orderId, orders.id), eq(main.position, 0)))
-    .innerJoin(items, eq(items.id, main.itemId))
-    .where(and(supplierId ? eq(orders.supplierId, supplierId) : undefined, teamId ? forTeam : undefined))
-    .orderBy(desc(orders.orderDate), desc(orders.createdAt));
-  const ledger = await loadLedger(db, supplierId ? { supplierIds: [supplierId] } : {});
-  const costs = await loadLandedCosts(
-    db,
-    rows.map((row) => row.orderId),
-    ledger,
-  );
-  const costed = rows.filter((row) => costs.get(row.orderId)!.totalInr > 0);
-  const ids = costed.map((row) => row.orderId);
-
-  const [terms, splits, goods, supplierOptions, teamOptions] = await Promise.all([
+  const listed = and(supplierId ? eq(orders.supplierId, supplierId) : undefined, teamId ? forTeam : undefined);
+  // The listed orders as a subquery, so their terms and team splits load beside the rows, the ledger and the options (a
+  // wider set only adds orders nobody looks up); then the landed costs and the credits' details together.
+  const listedIds = db.select({ id: orders.id }).from(orders).where(listed);
+  const [rows, ledger, terms, splits, supplierOptions, teamOptions] = await Promise.all([
+    db
+      .select({
+        orderId: orders.id,
+        po: orders.poNumber,
+        supplier: { id: suppliers.id, name: suppliers.name },
+        // The currency of `goodsPayments[].amountCny`; every other figure here is INR.
+        currency: orders.currency,
+        item: items.name,
+        unit: unitSymbol,
+        quantity: main.quantity,
+        // The PO in its own currency and the rate saved on the order (0012; null for older orders), for the report
+        // download (docs/report-downloads.md). The landed cost's goods stay the credits at their own rates.
+        orderDate: orders.orderDate,
+        // Received quantity x rate; poValueCny the ordered quantity x rate, for reference.
+        orderValueCny: orderMoney.orderValueCny,
+        poValueCny: orderMoney.poValueCny,
+        exchangeRate: orders.exchangeRate,
+      })
+      .from(orders)
+      .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
+      .innerJoin(main, and(eq(main.orderId, orders.id), eq(main.position, 0)))
+      .innerJoin(items, eq(items.id, main.itemId))
+      .where(listed)
+      .orderBy(desc(orders.orderDate), desc(orders.createdAt)),
+    loadLedger(db, supplierId ? { supplierIds: [supplierId] } : {}),
     db
       .selectDistinct({ orderId: orderLines.orderId, terms: containers.terms })
       .from(containerLines)
       .innerJoin(orderLines, eq(orderLines.id, containerLines.orderLineId))
       .innerJoin(containers, eq(containers.id, containerLines.containerId))
-      .where(inArray(orderLines.orderId, ids)),
+      .where(inArray(orderLines.orderId, listedIds)),
     db
       .select({ orderId: orderLines.orderId, teamId: teams.id, team: teams.name, pieces: sql<number>`sum(${warehouseReceiptLines.quantity})`.mapWith(Number) })
       .from(warehouseReceiptLines)
       .innerJoin(warehouseReceipts, stocked)
       .innerJoin(orderLines, eq(orderLines.id, warehouseReceiptLines.orderLineId))
       .innerJoin(teams, eq(teams.id, warehouseReceiptLines.teamId))
-      .where(inArray(orderLines.orderId, ids))
+      .where(inArray(orderLines.orderId, listedIds))
       .groupBy(orderLines.orderId, teams.id)
       .having(sql`sum(${warehouseReceiptLines.quantity}) > 0`)
       .orderBy(asc(teams.createdAt), asc(teams.name)),
-    // Goods: the credits that settled each order (the ledger's FIFO slices), oldest first, each at its own rate (as loadLandedCosts).
-    sliceDetails(
-      db,
-      ids.flatMap((id) => ledger.order(id)?.slices ?? []),
-    ),
     db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
@@ -82,6 +73,20 @@ export async function landedCostList(db: Database, { supplierId, teamId }: { sup
       .orderBy(asc(suppliers.createdAt), asc(suppliers.name)),
     db.select({ id: teams.id, name: teams.name }).from(teams).where(eq(teams.status, "Active")).orderBy(asc(teams.createdAt), asc(teams.name)),
   ]);
+  const [costs, goods] = await Promise.all([
+    loadLandedCosts(
+      db,
+      rows.map((row) => row.orderId),
+      ledger,
+    ),
+    // Goods: the credits that settled each order (the ledger's FIFO slices), oldest first, each at its own rate (as
+    // loadLandedCosts); read for every listed order, looked up for the costed ones.
+    sliceDetails(
+      db,
+      rows.flatMap((row) => ledger.order(row.orderId)?.slices ?? []),
+    ),
+  ]);
+  const costed = rows.filter((row) => costs.get(row.orderId)!.totalInr > 0);
 
   const list = costed.map((row) => {
     const cost = costs.get(row.orderId)!;

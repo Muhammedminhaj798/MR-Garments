@@ -214,7 +214,7 @@ export async function containersTimeline(db: Database, f: Filters, today: string
  * account has `held: true` and null figures, and counts in no total. `dueNext30Cny`: due supplier payments (not voided),
  * today to today + 30. `totals` and `dueNext30Cny` are CNY only, `...ByCurrency` has every currency.
  */
-export async function paymentsPerSupplier(db: Database, f: Filters, today: string) {
+export async function paymentsPerSupplier(db: Database, f: Filters, today: string, ledgerLoad?: Promise<Ledger>) {
   const where = orderFilter(f);
   const newestFirst = [desc(orders.orderDate), desc(orders.poNumber)];
   const [open, finished, ledger, names] = await Promise.all([
@@ -240,7 +240,7 @@ export async function paymentsPerSupplier(db: Database, f: Filters, today: strin
       .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
       .where(and(where, orderClosed))
       .orderBy(...newestFirst),
-    loadLedger(db, f.supplierId ? { supplierIds: [f.supplierId] } : {}),
+    ledgerLoad ?? loadLedger(db, f.supplierId ? { supplierIds: [f.supplierId] } : {}),
     db.select({ id: suppliers.id, name: suppliers.name }).from(suppliers),
   ]);
   // ponytail: grouped in memory over the open orders and the accounts; a GROUP BY when orders reach thousands.
@@ -359,19 +359,21 @@ export async function landedCostByMonth(db: Database, f: Filters, today: string)
 
 /** The hub's stat strips (32), from the same reports and filters, plus the active suppliers for its filter. */
 export async function summary(db: Database, f: Filters, today: string) {
+  // One ledger for the payments strip and the payable balances (the same scope as paymentsPerSupplier's own).
+  const ledgerLoad = loadLedger(db, f.supplierId ? { supplierIds: [f.supplierId] } : {});
   const [status, deliveries, received, timeline, paid, byMonth, supplierOptions, ledger] = await Promise.all([
     orderStatus(db, f, today),
     deliveriesPerDay(db, f, today),
     orderedVsReceived(db, f),
     containersTimeline(db, f, today),
-    paymentsPerSupplier(db, f, today),
+    paymentsPerSupplier(db, f, today, ledgerLoad),
     landedCostByMonth(db, f, today),
     db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
       .where(eq(suppliers.status, "Active"))
       .orderBy(asc(suppliers.createdAt), asc(suppliers.name)),
-    loadLedger(db, f.supplierId ? { supplierIds: [f.supplierId] } : {}),
+    ledgerLoad,
   ]);
   const short = (inUnit: string) => sum(received.lines, (line) => (line.unit === inUnit ? line.short : 0));
   return {

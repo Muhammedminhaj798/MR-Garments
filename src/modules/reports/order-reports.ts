@@ -68,8 +68,8 @@ export function currencyTotals<T extends { currency: string; held: boolean; orde
   });
 }
 
-/** The report and each kept order's landed cost (RPT-S1 adds its parts). Seven queries, plus loadLandedCosts. */
-export async function buildOrderReports(db: Database, q: Query) {
+/** The report's SQL filters, over `orders` joined to `suppliers` (status and payment status are applied after, in memory). */
+function reportWhere(q: Query) {
   const po = q.po || undefined;
   const supplierText = q.supplier || undefined;
   // Orders with some of their own goods on a stocked receipt at that warehouse.
@@ -77,6 +77,24 @@ export async function buildOrderReports(db: Database, q: Query) {
     join ${warehouseReceipts} on ${warehouseReceipts.id} = ${warehouseReceiptLines.receiptId} and ${warehouseReceipts.status} = 'stocked'
     join ${orderLines} on ${orderLines.id} = ${warehouseReceiptLines.orderLineId}
     where ${orderLines.orderId} = ${orders.id} and ${warehouseReceipts.locationId} = ${q.warehouseId})`;
+  return and(
+    orderFilter(q),
+    po ? ilike(orders.poNumber, `%${escapeLike(po)}%`) : undefined,
+    supplierText ? ilike(suppliers.name, `%${escapeLike(supplierText)}%`) : undefined,
+    q.stage ? eq(orders.stage, q.stage) : undefined,
+    q.currency ? eq(orders.currency, q.currency) : undefined,
+    q.warehouseId ? stockedAt : undefined,
+  );
+}
+
+/** The ids of the orders the report's SQL filters keep: a subquery, a superset of its rows (RPT-S1 reads their lines beside it). */
+export const reportOrderIds = (db: Database, q: Query) =>
+  db.select({ id: orders.id }).from(orders).innerJoin(suppliers, eq(suppliers.id, orders.supplierId)).where(reportWhere(q));
+
+/** The report and each kept order's landed cost (RPT-S1 adds its parts). Seven queries, plus loadLandedCosts. */
+export async function buildOrderReports(db: Database, q: Query) {
+  const po = q.po || undefined;
+  const supplierText = q.supplier || undefined;
   const nameOf = (table: typeof suppliers | typeof locations, id?: string) => (id ? db.select({ name: table.name }).from(table).where(eq(table.id, id)) : []);
 
   const [rows, supplierOptions, warehouseOptions, supplier, warehouse, ledger] = await Promise.all([
@@ -86,16 +104,7 @@ export async function buildOrderReports(db: Database, q: Query) {
       .innerJoin(suppliers, eq(suppliers.id, orders.supplierId))
       .innerJoin(main, and(eq(main.orderId, orders.id), eq(main.position, 0)))
       .innerJoin(items, eq(items.id, main.itemId))
-      .where(
-        and(
-          orderFilter(q),
-          po ? ilike(orders.poNumber, `%${escapeLike(po)}%`) : undefined,
-          supplierText ? ilike(suppliers.name, `%${escapeLike(supplierText)}%`) : undefined,
-          q.stage ? eq(orders.stage, q.stage) : undefined,
-          q.currency ? eq(orders.currency, q.currency) : undefined,
-          q.warehouseId ? stockedAt : undefined,
-        ),
-      )
+      .where(reportWhere(q))
       .orderBy(...newestFirst),
     db
       .select({ id: suppliers.id, name: suppliers.name })
@@ -109,7 +118,9 @@ export async function buildOrderReports(db: Database, q: Query) {
       .orderBy(asc(locations.createdAt), asc(locations.name)),
     nameOf(suppliers, q.supplierId),
     nameOf(locations, q.warehouseId),
-    loadLedger(db),
+    // Every row is the supplier's when one is given (orderFilter), and each account's FIFO projection reads only its own
+    // rows: that supplier's ledger settles them exactly as the whole one does.
+    loadLedger(db, q.supplierId ? { supplierIds: [q.supplierId] } : {}),
   ]);
   // Status and payment status come from the row's own figures and the projection, so they are applied here. A held or
   // unposted order has no payment status, so it matches none.
