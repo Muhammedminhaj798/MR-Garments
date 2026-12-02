@@ -144,9 +144,9 @@ const brief = (row: Awaited<ReturnType<typeof supplierOr404>>) => ({ id: row.id,
 // SH-1 Overview: the live accounts apart from the historical totals, per currency.
 
 export async function supplierOverview(db: Database, supplierId: string) {
-  const [supplier, [ledger, { report }, credits, holdRows, counts]] = await withSupplier(db, supplierId, () =>
+  // The supplier's ledger is the one the order report reads (loadLedger of this supplier): read once, not twice.
+  const [supplier, [{ report, ledger }, credits, holdRows, counts]] = await withSupplier(db, supplierId, () =>
     Promise.all([
-      loadLedger(db, { supplierIds: [supplierId] }),
       buildOrderReports(db, orderReportsQuery.parse({ supplierId })),
       // The ledger's own payment credits and voids (legacy advance receipts included): the active total is their sum.
       db

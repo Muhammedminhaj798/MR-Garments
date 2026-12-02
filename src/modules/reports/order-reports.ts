@@ -199,5 +199,6 @@ export async function buildOrderReports(db: Database, q: Query) {
     },
     options: { suppliers: supplierOptions, warehouses: warehouseOptions },
   };
-  return { report, costs };
+  // The ledger read here (that supplier's when the query names one), so a caller needing the same one reads it once.
+  return { report, costs, ledger };
 }
